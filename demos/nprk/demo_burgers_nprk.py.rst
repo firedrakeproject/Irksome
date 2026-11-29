@@ -23,11 +23,11 @@ There are many choices of non-linear partitioning, but
 
 is selected.
 
-With homogenous Dirichlet boundary conditions, this equation gives rise to the weak form
+With homogeneous Dirichlet boundary conditions, this equation gives rise to the weak form
 
 .. math::
 
-   (v, \partial_t u) + (v, u_2\, \partial_x u_1) + (\partial_x v, \epsilon\, \partial_x u_2) = 0
+   (v, \partial_t u) + (v, u_2\, \partial_x u_1) + (\partial_x v, \epsilon\, \partial_x u_1) = 0
 
 Following the paper, this equation is solved numerically for :math:`\epsilon=1/200`, :math:`x\in[-2,2]`, :math:`t\in[0,0.6]`
 with :math:`1000` grid points and the initial condition
@@ -38,21 +38,19 @@ with :math:`1000` grid points and the initial condition
 
 The timestep :math:`\Delta t=6\cdot 10^{-3}` is selected as the middle of the range tested in the referenced paper.
 
-To implement this, begin by importing firedrake::
+Import the Firedrake and Irksome objects used in the demo::
 
-   from firedrake import *
-
-Additionally, a few basic items and the NPRK time stepper are imported from irksome::
-
-   from irksome import Dt, MeshConstant, NonlinearlyPartitionedRKTimeStepper
+   from firedrake import (
+       Constant, DirichletBC, Function, FunctionSpace, IntervalMesh,
+       SpatialCoordinate, TestFunction, dx, exp, inner,
+   )
+   from irksome import Dt, IMEXNPRKTableau, MeshConstant, NonlinearlyPartitionedRKTimeStepper
 
 The NPRK tableaux are implemented in :class:`irksome.tableaux.nprk_tableaux.NPRKTableau`.
 If each argument is treated implicitly on at least one stage, the tableau is considered implicit-implicit (IMIM).
 If only one argument is treated implicitly across all stages, the tableau is implicit-explicit (IMEX).
 IMIM tableaux can be accessed through :class:`irksome.IMIMNPRKTableau` and IMEX through :class:`irksome.IMEXNPRKTableau`.
-For this problem, the NPRK-IMEX forward Euler tableau is selected::
-
-   from irksome import IMEXNPRKTableau
+For this problem, use the NPRK IMEX Euler tableau::
 
    nprk_tableau = IMEXNPRKTableau("euler")
 
@@ -96,11 +94,11 @@ The NPRK time stepper is initialized by::
 
    stepper = NonlinearlyPartitionedRKTimeStepper(F, nprk_tableau, t, dt, u, u_1, u_2, bcs=bc)
 
-The values are updated at each stage using the :meth:`~.NonlinearlyPartitionedRKTimeStepper.advance` method::
+Advance the solution one time step at a time using the :meth:`~.NonlinearlyPartitionedRKTimeStepper.advance` method::
 
-   while (float(t) < 1.0):
-      if (float(t) + float(dt) > 1.0):
-         dt.assign(1.0 - float(t))
-      stepper.advance()
-      print(float(t))
-      t.assign(float(t) + float(dt))
+   while float(t) < TMAX:
+       if float(t) + float(dt) > TMAX:
+           dt.assign(TMAX - float(t))
+       stepper.advance()
+       t.assign(float(t) + float(dt))
+       print(float(t))
