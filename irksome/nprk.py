@@ -3,15 +3,16 @@ Buvoli and Southworth."""
 import numpy as np
 
 from firedrake import Function, NonlinearVariationalProblem, NonlinearVariationalSolver
+from ufl import as_tensor, as_ufl
 
 from .ufl.deriv import TimeDerivative, expand_time_derivatives
 
-from .tools import replace
+from .tools import fields_to_components, get_sub, replace, reshape
 from .constant import MeshConstant
 from .tableaux.nprk_tableaux import NPRKTableau
 
 
-def getFormsNPRK(F, u0, u1, u2, t, dt):
+def getFormsNPRK(F, u0, u1, u2, t, dt, *, aux_indices=()):
     """Generates three forms: one for implicit solves in each of the arguments
     and one for mass solves"""
 
@@ -54,10 +55,16 @@ def getFormsNPRK(F, u0, u1, u2, t, dt):
     # Functions for first and second argument of explicit mass solve
     u_arg1, u_arg2 = Function(V), Function(V)
 
-    # (NOTE): Replacing both u0 and Dt(u0) allows the value of the auxiliary variables to be
-    #         determined while solving for the stage derivative of time-dependent variables
+    # During a mass solve, u_stage holds the later stage of the pair.
+    # Solve for differential derivatives and algebraic state values in k.
+    mass_state = u_stage
+    aux_components = fields_to_components(V, aux_indices)
+    if aux_components:
+        mass_state = reshape(u_stage, u0.ufl_shape)
+        mass_unknown = reshape(k, u0.ufl_shape)
+        mass_state[aux_components] = mass_unknown[aux_components]
 
-    repl_mass = {u0: k, TimeDerivative(u0): k, u1: u_arg1, u2: u_arg2, t: t + c * dt}
+    repl_mass = {u0: mass_state, TimeDerivative(u0): k, u1: u_arg1, u2: u_arg2, t: t + c * dt}
     F_mass = replace(F, repl_mass)
 
     return u_stage, u_tilde, u_exp, (a, c), F_arg1, F_arg2, k, u_arg1, u_arg2, F_mass
@@ -82,7 +89,7 @@ class NonlinearlyPartitionedRKTimeStepper:
     :arg u1: A :class:`firedrake.Function` instance indicating the first argument in `F`
     :arg u2: A :class:`firedrake.Function` instance indicating the second argument in `F`
     :arg bcs: An iterable of :class:`firedrake.DirichletBC` containing the strongly-enforced
-              boundary conditions. These are applied at each stage of the RK method.
+              boundary conditions. These are evaluated at the time of each implicit stage.
     :arg arg1_solver_parameters: A :class:`dict` of solver parameters that will be used in the
                                  implicit solves in the first argument.
     :arg arg2_solver_parameters: A :class:`dict` of solver parameters that will be used in the
@@ -91,11 +98,16 @@ class NonlinearlyPartitionedRKTimeStepper:
                           solves when the operator must be evaluated on previous stages.
     :arg appctx: An optional :class:`dict` containing application context.
     :arg nullspace: An optional null space object.
+    :arg aux_indices: Zero-based indices of the algebraic fields in the mixed space.
+                      These fields have no time derivative in ``F``. When mass solves are
+                      needed, their algebraic equations must determine their values at a
+                      fixed differential state. Use a stiffly accurate tableau to return
+                      the algebraic state from the last solved stage.
     """
 
     def __init__(self, F, nprk_tableau: NPRKTableau, t, dt, u0, u1, u2, bcs=None,
                  arg1_solver_parameters=None, arg2_solver_parameters=None,
-                 mass_parameters=None, appctx=None, nullspace=None):
+                 mass_parameters=None, appctx=None, nullspace=None, *, aux_indices=()):
 
         if bcs is None:
             bcs = []
@@ -105,28 +117,46 @@ class NonlinearlyPartitionedRKTimeStepper:
 
         self.dt = dt
         self.u = u0
+        V = u0.function_space()
+        self.aux_indices = tuple(aux_indices) if aux_indices is not None else ()
+        if any(not isinstance(field, (int, np.integer)) or not 0 <= field < len(V)
+               for field in self.aux_indices):
+            raise ValueError("aux_indices must contain valid field indices")
 
         # preprocess time derivatives
         F = expand_time_derivatives(F, t=t, timedep_coeffs=(u0,))
 
         self.u_stage, self.u_tilde, self.u_exp, self.ac, F_arg1, F_arg2, \
-            self.k, self.u_arg1, self.u_arg2, F_mass = getFormsNPRK(F, u0, u1, u2, t, dt)
+            self.k, self.u_arg1, self.u_arg2, F_mass = getFormsNPRK(
+                F, u0, u1, u2, t, dt, aux_indices=self.aux_indices)
 
-        V = u0.function_space()
         # Operator evaluations for the pairs of stage arguments
         self.fs = {tuple(jk): Function(V) for jk in nprk_tableau.all_indices}
         # Stage values, needed for most general tableaux
         self.us = [Function(V) for _ in range(nprk_tableau.num_stages)]
 
-        # BCs can be passed straight through to stage value solvers
-        arg_probs = tuple(NonlinearVariationalProblem(F_, self.u_stage, bcs)
-                          for F_ in (F_arg1, F_arg2))
-
-        # Additional BCs for mass solvers
+        # Boundary data depend on the stage being solved.
+        self.c_bc = MeshConstant(V.mesh()).Constant(0.0)
+        bc_time = {t: t + self.c_bc * dt}
+        stage_bcs = []
         bcs_mass = []
         for bc in bcs:
-            bcs_mass.append(bc.reconstruct(g=0.0))
+            try:
+                bc_value = as_ufl(bc._original_arg)
+            except ValueError:
+                bc_value = as_tensor(bc._original_arg)
+            stage_value = replace(bc_value, bc_time)
+            stage_bcs.append(bc if stage_value is bc_value else bc.reconstruct(g=stage_value))
 
+            mass_value = 0.0
+            if self.aux_indices:
+                field = 0 if len(V) == 1 else bc.function_space_index()
+                if field in self.aux_indices:
+                    mass_value = get_sub(self.u_stage, bc._indices)
+            bcs_mass.append(bc.reconstruct(g=mass_value))
+
+        arg_probs = tuple(NonlinearVariationalProblem(F_, self.u_stage, stage_bcs)
+                          for F_ in (F_arg1, F_arg2))
         mass_prob = NonlinearVariationalProblem(F_mass, self.k, bcs_mass)
 
         appctx_irksome = {"F": F,
@@ -202,7 +232,10 @@ class NonlinearlyPartitionedRKTimeStepper:
             self.mass_solver.solve()
             self.num_mass_nonlinear_iterations += self.mass_solver.snes.getIterationNumber()
             self.num_mass_linear_iterations += self.mass_solver.snes.getLinearSolveIterations()
-            self.fs[j, k].assign(self.k)
+            derivative = self.fs[j, k]
+            derivative.assign(self.k)
+            for field in self.aux_indices:
+                derivative.subfunctions[field].assign(0)
 
     def advance(self):
         """Takes a single time step"""
@@ -231,6 +264,7 @@ class NonlinearlyPartitionedRKTimeStepper:
             j, k = impl_indices[i-1]
             a.assign(coeffs[i-1])
             c.assign(abscissae[j])
+            self.c_bc.assign(abscissae[i])
             self.u_exp.assign(self.us[i-1])
 
             # Sum over previous stages
