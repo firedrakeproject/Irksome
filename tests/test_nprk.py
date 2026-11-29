@@ -1,16 +1,26 @@
 import numpy as np
-
-from math import isclose
-
 import pytest
-from firedrake import *
-from irksome import Dt, MeshConstant, NonlinearlyPartitionedRKTimeStepper, IMIMNPRKTableau, IMEXNPRKTableau, NPRKTableau
+from firedrake import UnitIntervalMesh, FunctionSpace, SpatialCoordinate, \
+    cos, pi, exp, div, grad, Function, inner, dx, TestFunction, errornorm, \
+    norm, Constant, IntervalMesh, atan, DirichletBC, assemble, ds
+from irksome import Dt, MeshConstant, NonlinearlyPartitionedRKTimeStepper, \
+    IMIMNPRKTableau, IMEXNPRKTableau, NPRKTableau
 
 
 @pytest.mark.parametrize("stage_weight, expected", [(1.0, True), (0.999999, False)])
 def test_nprk_stiff_accuracy(stage_weight, expected):
     tableau = NPRKTableau({(1, 1, 0): stage_weight}, {(1, 0): 1.0}, order=1)
     assert tableau.is_stiffly_accurate is expected
+
+
+def test_nprk_stepper_rejects():
+    """Tableaux can be defined generally but only some are compatible with the stepper"""
+    a = {(1, 1, 0): 0.5, (2, 2, 0): 1.0}
+    tableau = NPRKTableau(a, {(2, 1): 1.0}, order=1)
+
+    # The stepper validates the tableau before accessing the form or functions.
+    with pytest.raises(ValueError, match="Operator evaluations must pair equal or adjacent stages"):
+        NonlinearlyPartitionedRKTimeStepper(None, tableau, None, None, None, None, None)
 
 
 def burgers(nprk_tableau, order, N):
@@ -125,6 +135,7 @@ def heat_dirichletbc(nprk_tableau):
                                                   arg2_solver_parameters=luparams,
                                                   mass_parameters=luparams)
 
+    bnd_error = inner(u - uexact, u - uexact) * ds
     t_end = 2.0
     while float(t) < t_end:
         print("Current time: ", float(t))
@@ -134,8 +145,7 @@ def heat_dirichletbc(nprk_tableau):
         t.assign(float(t) + float(dt))
         # Check solution and boundary values
         assert errornorm(uexact, u) / norm(uexact) < 10.0 ** -3
-        assert isclose(u.at(x0), u_0)
-        assert isclose(u.at(x1), u_1)
+        assert abs(assemble(bnd_error)) ** 0.5 < 1e-12
 
 
 @pytest.mark.parametrize("nprk_t", [IMIMNPRKTableau("cn"),
