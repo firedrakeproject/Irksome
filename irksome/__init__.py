@@ -13,6 +13,7 @@ from .tableaux.multistep_tableaux import (
     AdamsBashforth,
     AdamsMoulton,
 )
+from .tableaux.nprk_tableaux import NPRKTableau, IMEXNPRKTableau, IMIMNPRKTableau
 from .tableaux.pep_explicit_rk import PEPRK
 from .ufl.deriv import Dt, expand_time_derivatives, check_irksome_import_order
 from .ufl.lag import lag
@@ -41,9 +42,6 @@ from .nystrom_stepper import (
 from .stage_value import StageValueTimeStepper
 
 from .multistep import MultistepTimeStepper
-
-from .nprk import NonlinearlyPartitionedRKTimeStepper
-from .nprk_tableaux import NPRKTableau, IMEXNPRKTableau, IMIMNPRKTableau
 
 __all__ = [
     "AdamsBashforth",
@@ -84,10 +82,9 @@ __all__ = [
     "ContinuousPetrovGalerkinTimeStepper",
     "DiscontinuousGalerkinTimeStepper",
     "MultistepTimeStepper",
-    "NonlinearlyPartitionedRKTimeStepper",
     "NPRKTableau",
     "IMEXNPRKTableau",
-    "IMIMNPRKTableau"
+    "IMIMNPRKTableau",
 ]
 
 
@@ -98,6 +95,7 @@ try:
     from .labeling import TimeQuadratureLabel
     from .discontinuous_galerkin_stepper import DiscontinuousGalerkinTimeStepper
     from .galerkin_stepper import ContinuousPetrovGalerkinTimeStepper
+    from .nprk import NonlinearlyPartitionedRKTimeStepper
 
     from .pc import (
         ClinesBase,
@@ -116,6 +114,7 @@ try:
 
     __all__ += [
         "TimeQuadratureLabel",
+        "NonlinearlyPartitionedRKTimeStepper",
         "DiscontinuousGalerkinScheme",
         "ContinuousPetrovGalerkinScheme",
         "ClinesBase",

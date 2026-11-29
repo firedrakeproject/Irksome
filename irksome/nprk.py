@@ -8,7 +8,7 @@ from .ufl.deriv import TimeDerivative, expand_time_derivatives
 
 from .tools import replace
 from .constant import MeshConstant
-from .nprk_tableaux import NPRKTableau
+from .tableaux.nprk_tableaux import NPRKTableau
 
 
 def getFormsNPRK(F, u0, u1, u2, t, dt):
@@ -73,7 +73,7 @@ class NonlinearlyPartitionedRKTimeStepper:
 
     :arg F: A :class:`ufl.Form` instance describing partitioned operator F(t, u1, u2) == 0,
              where `u1` and `u2` denote the first and second arguments
-    :arg nprk_tableau: A :class:`nprk_tableaux.NPRKTableau` instance giving the NPRK scheme
+    :arg nprk_tableau: A :class:`irksome.tableaux.nprk_tableaux.NPRKTableau` instance giving the NPRK scheme
     :arg t: A :class:`MeshConstant` attribute referring to the current time
     :arg dt: A :class:`MeshConstant` attribute referring to the current time step
     :arg u0: A :class:`firedrake.Function` instance containing the current solution value.

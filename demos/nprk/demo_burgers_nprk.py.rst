@@ -46,7 +46,7 @@ Additionally, a few basic items and the NPRK time stepper are imported from irks
 
    from irksome import Dt, MeshConstant, NonlinearlyPartitionedRKTimeStepper
 
-The NPRK tableaux are implemented in :class:`irksome.nprk_tableaux.NPRKTableau`.
+The NPRK tableaux are implemented in :class:`irksome.tableaux.nprk_tableaux.NPRKTableau`.
 If each argument is treated implicitly on at least one stage, the tableau is considered implicit-implicit (IMIM).
 If only one argument is treated implicitly across all stages, the tableau is implicit-explicit (IMEX).
 IMIM tableaux can be accessed through :class:`irksome.IMIMNPRKTableau` and IMEX through :class:`irksome.IMEXNPRKTableau`.
