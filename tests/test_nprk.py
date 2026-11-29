@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from firedrake import UnitIntervalMesh, FunctionSpace, SpatialCoordinate, \
-    cos, pi, exp, div, grad, Function, inner, dx, TestFunction, errornorm, \
+    cos, sin, pi, exp, div, grad, Function, inner, dx, TestFunction, errornorm, \
     norm, Constant, IntervalMesh, atan, DirichletBC, assemble, ds
 from irksome import Dt, MeshConstant, NonlinearlyPartitionedRKTimeStepper, \
     IMIMNPRKTableau, IMEXNPRKTableau, NPRKTableau
@@ -21,6 +21,19 @@ def test_nprk_stepper_rejects():
     # The stepper validates the tableau before accessing the form or functions.
     with pytest.raises(ValueError, match="Operator evaluations must pair equal or adjacent stages"):
         NonlinearlyPartitionedRKTimeStepper(None, tableau, None, None, None, None, None)
+
+    # Invalid tableaux are rejected when constructed
+    a, b = {(1, 1, 0): 1.0}, {(1, 0): 1.0}
+    with pytest.raises(ValueError, match="Weighting matrix indices"):
+        NPRKTableau(a, {(5, 0): 1.0}, order=1)
+    with pytest.raises(ValueError, match="order must be positive"):
+        NPRKTableau(a, b, order=0)
+    with pytest.raises(TypeError, match="order must be an integer"):
+        NPRKTableau(a, b, order=True)
+    with pytest.raises(ValueError, match="finite"):
+        NPRKTableau({(1, 1, 0): float("nan")}, b, order=1)
+    with pytest.raises(TypeError, match="integers"):
+        NPRKTableau({(True, 1, 0): 1.0}, b, order=1)
 
 
 def burgers(nprk_tableau, order, N):
@@ -73,6 +86,11 @@ def burgers(nprk_tableau, order, N):
     pytest.param(IMEXNPRKTableau("euler"), id="IMEX Forward Euler"),
     pytest.param(IMEXNPRKTableau("2[32]a"), id="IMEX 2[32]a"),
     pytest.param(IMEXNPRKTableau("2[32]b"), id="IMEX 2[32]b"),
+    pytest.param(IMEXNPRKTableau("2[31]"), id="IMEX 2[31]"),
+    pytest.param(IMEXNPRKTableau("2[43]-Si"), id="IMEX 2[43]-Si"),
+    pytest.param(IMEXNPRKTableau("2[43]-SiSa"), id="IMEX 2[43]-SiSa"),
+    pytest.param(IMEXNPRKTableau("3[54]-Sa"), id="IMEX 3[54]-Sa"),
+    pytest.param(IMEXNPRKTableau("3[54]-Si"), id="IMEX 3[54]-Si"),
 ])
 def test_1d_burgers(nprk_t):
     order = nprk_t.order
@@ -153,3 +171,54 @@ def heat_dirichletbc(nprk_tableau):
                          ids=["Crank-Nicholson", "2nd Order Stiffly Accurate"])
 def test_1d_heat_dirichletbc(nprk_t):
     heat_dirichletbc(nprk_t)
+
+
+def heat_timedep_bc(nprk_tableau, N, weights):
+    """Heat equation whose exact solution is linear in space (so there is no spatial
+    error) and whose Dirichlet data vary in time. The diffusion is split between the two
+    arguments according to weights."""
+    msh = IntervalMesh(10, 1.0)
+    V = FunctionSpace(msh, "CG", 1)
+    MC = MeshConstant(msh)
+    t_end = 0.5
+    dt = MC.Constant(t_end / N)
+    t = MC.Constant(0.0)
+    (x,) = SpatialCoordinate(msh)
+
+    uexact = 1 + x * (1 + sin(2 * t))
+    rhs = Dt(uexact) - div(grad(uexact))
+    u = Function(V)
+    u.interpolate(uexact)
+
+    u1, u2 = Function(V), Function(V)
+    v = TestFunction(V)
+    F = inner(Dt(u), v) * dx - inner(rhs, v) * dx
+    for w, u_arg in zip(weights, (u1, u2)):
+        if w != 0:
+            F += w * inner(grad(u_arg), grad(v)) * dx
+    bc = DirichletBC(V, uexact, "on_boundary")
+
+    luparams = {"mat_type": "aij", "ksp_type": "preonly", "pc_type": "lu"}
+    stepper = NonlinearlyPartitionedRKTimeStepper(F, nprk_tableau, t, dt, u, u1, u2, bcs=bc,
+                                                  arg1_solver_parameters=luparams,
+                                                  arg2_solver_parameters=luparams,
+                                                  mass_parameters=luparams)
+    for _ in range(N):
+        stepper.advance()
+        t.assign(float(t) + float(dt))
+
+    return errornorm(uexact, u) / norm(uexact)
+
+
+# IMIM tableaux are implicit in both arguments. IMEX tableaux are only implicit in the first,
+# which must therefore hold all of the (stiff) diffusion.
+@pytest.mark.parametrize("nprk_t, weights", [
+    pytest.param(IMIMNPRKTableau("stiff2"), (0.5, 0.5), id="Stiff-2"),
+    pytest.param(IMEXNPRKTableau("2[31]"), (1.0, 0.0), id="IMEX 2[31]"),
+    pytest.param(IMEXNPRKTableau("2[32]a"), (1.0, 0.0), id="IMEX 2[32]a"),
+])
+def test_1d_heat_timedep_bc(nprk_t, weights):
+    """Time-dependent boundary data must be handled consistently by the stage and mass solves."""
+    errs = np.array([heat_timedep_bc(nprk_t, N, weights) for N in [20, 40]])
+    conv = np.log2(errs[0] / errs[1])
+    assert conv > nprk_t.order - 0.4

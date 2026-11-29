@@ -5,9 +5,10 @@ import numpy as np
 from firedrake import Function, NonlinearVariationalProblem, NonlinearVariationalSolver
 from ufl import as_tensor, as_ufl
 
-from .ufl.deriv import TimeDerivative, expand_time_derivatives
+from .ufl.deriv import Dt, TimeDerivative, expand_time_derivatives
 
-from .tools import fields_to_components, get_sub, replace, reshape
+from .tools import fields_to_components, replace, reshape
+from .backend import get_backend
 from .constant import MeshConstant
 from .tableaux.nprk_tableaux import NPRKTableau
 
@@ -97,23 +98,24 @@ class NonlinearlyPartitionedRKTimeStepper:
     :arg mass_parameters: A :class:`dict` of solver parameters that will be used in the mass
                           solves when the operator must be evaluated on previous stages.
     :arg appctx: An optional :class:`dict` containing application context.
-    :arg nullspace: An optional null space object.
     :arg aux_indices: Zero-based indices of the algebraic fields in the mixed space.
-                      These fields have no time derivative in ``F``. When mass solves are
-                      needed, their algebraic equations must determine their values at a
-                      fixed differential state. Use a stiffly accurate tableau to return
-                      the algebraic state from the last solved stage.
+                      These fields have no time derivative in ``F``.
     """
 
     def __init__(self, F, nprk_tableau: NPRKTableau, t, dt, u0, u1, u2, bcs=None,
                  arg1_solver_parameters=None, arg2_solver_parameters=None,
-                 mass_parameters=None, appctx=None, nullspace=None, *, aux_indices=()):
+                 mass_parameters=None, appctx=None, *, aux_indices=()):
 
         if bcs is None:
             bcs = []
 
+        if not isinstance(nprk_tableau, NPRKTableau):
+            raise TypeError("nprk_tableau must be an NPRKTableau")
         self.tableau = nprk_tableau
         self._validate_tableau()
+
+        if u0 is u1 or u0 is u2 or u1 is u2:
+            raise ValueError("u0, u1, and u2 must be distinct Functions")
 
         self.dt = dt
         self.u = u0
@@ -135,6 +137,9 @@ class NonlinearlyPartitionedRKTimeStepper:
         # Stage values, needed for most general tableaux
         self.us = [Function(V) for _ in range(nprk_tableau.num_stages)]
 
+        backend_cls = get_backend("firedrake")
+        _, c_mass = self.ac
+
         # Boundary data depend on the stage being solved.
         self.c_bc = MeshConstant(V.mesh()).Constant(0.0)
         bc_time = {t: t + self.c_bc * dt}
@@ -148,11 +153,20 @@ class NonlinearlyPartitionedRKTimeStepper:
             stage_value = replace(bc_value, bc_time)
             stage_bcs.append(bc if stage_value is bc_value else bc.reconstruct(g=stage_value))
 
-            mass_value = 0.0
+            # The mass solve is for the time derivative, except for algebraic fields where
+            # it is for the state. The boundary data must be consistent with this.
+            is_aux = False
             if self.aux_indices:
                 field = 0 if len(V) == 1 else bc.function_space_index()
-                if field in self.aux_indices:
-                    mass_value = get_sub(self.u_stage, bc._indices)
+                is_aux = field in self.aux_indices
+
+            mass_value = 0.0
+            if is_aux:
+                mass_value = backend_cls.bc2space(bc, self.u_stage)
+            else:
+                bc_dt = expand_time_derivatives(Dt(bc_value), t=t, timedep_coeffs=(u0,))
+                if bc_dt != 0:
+                    mass_value = replace(bc_dt, {t: t + c_mass * dt})
             bcs_mass.append(bc.reconstruct(g=mass_value))
 
         arg_probs = tuple(NonlinearVariationalProblem(F_, self.u_stage, stage_bcs)
@@ -166,8 +180,7 @@ class NonlinearlyPartitionedRKTimeStepper:
                           "u0": u0,
                           "bcs": bcs,
                           "bc_type": "DAE",
-                          "stage_type": "nprk",
-                          "nullspace": nullspace}
+                          "stage_type": "nprk"}
         if appctx is None:
             appctx = appctx_irksome
         else:
@@ -175,14 +188,12 @@ class NonlinearlyPartitionedRKTimeStepper:
 
         # One solver corresponding to each implicit argument
         self.solvers = tuple(NonlinearVariationalSolver(arg_prb, appctx=appctx,
-                                                        solver_parameters=arg_prms,
-                                                        nullspace=nullspace)
+                                                        solver_parameters=arg_prms)
                              for arg_prb, arg_prms in zip(arg_probs, (arg1_solver_parameters,
                                                                       arg2_solver_parameters)))
 
         self.mass_solver = NonlinearVariationalSolver(mass_prob,
-                                                      solver_parameters=mass_parameters,
-                                                      nullspace=nullspace)
+                                                      solver_parameters=mass_parameters)
 
         self.num_steps = 0
 
@@ -217,8 +228,6 @@ class NonlinearlyPartitionedRKTimeStepper:
                 or not np.array_equal(implicit_rows, np.arange(1, tableau.num_stages))):
             raise ValueError("Each noninitial stage must have exactly one implicit term")
 
-        if tableau.b_indices is not None and np.any(tableau.b_indices >= tableau.num_stages):
-            raise ValueError("Output weights must reference existing stages")
         if not tableau.is_seq_coupled:
             raise ValueError("Operator evaluations must pair equal or adjacent stages")
 
@@ -276,15 +285,18 @@ class NonlinearlyPartitionedRKTimeStepper:
                     u_t_bit += dtc * float(a_ijk) * fbit
 
             # Implicit solve
-            self.solvers[args[i-1]].solve()
-            self.num_nonlinear_iterations[args[i-1]] += self.solvers[args[i-1]].snes.getIterationNumber()
-            self.num_linear_iterations[args[i-1]] += self.solvers[args[i-1]].snes.getLinearSolveIterations()
+            arg = args[i-1]
+
+            self.solvers[arg].solve()
+            self.num_nonlinear_iterations[arg] += self.solvers[arg].snes.getIterationNumber()
+            self.num_linear_iterations[arg] += self.solvers[arg].snes.getLinearSolveIterations()
 
             # Store the stage and its implicit residual before any mass solves.
             self.us[i].assign(u_stage)
             fs[j, k].assign((u_stage - u_tilde)/(dtc * a))
             self._evaluate_explicit_pairs(i)
 
+        # Ready for next step
         c.assign(0.0)
 
         self._finalize()
