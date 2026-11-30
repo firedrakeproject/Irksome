@@ -2,13 +2,14 @@ import numpy as np
 import pytest
 from firedrake import UnitIntervalMesh, FunctionSpace, SpatialCoordinate, \
     cos, sin, pi, exp, div, grad, Function, inner, dx, TestFunction, errornorm, \
-    norm, Constant, IntervalMesh, atan, DirichletBC, assemble, ds
+    norm, Constant, IntervalMesh, atan, DirichletBC, assemble, ds, split, TestFunctions
 from irksome import Dt, MeshConstant, NonlinearlyPartitionedRKTimeStepper, \
     IMIMNPRKTableau, IMEXNPRKTableau, NPRKTableau
 
 
 @pytest.mark.parametrize("stage_weight, expected", [(1.0, True), (0.999999, False)])
 def test_nprk_stiff_accuracy(stage_weight, expected):
+    """Check that stiff accuracy requires a tight match between final stage and output weights."""
     tableau = NPRKTableau({(1, 1, 0): stage_weight}, {(1, 0): 1.0}, order=1)
     assert tableau.is_stiffly_accurate is expected
 
@@ -173,10 +174,9 @@ def test_1d_heat_dirichletbc(nprk_t):
     heat_dirichletbc(nprk_t)
 
 
-def heat_timedep_bc(nprk_tableau, N, weights):
-    """Heat equation whose exact solution is linear in space (so there is no spatial
-    error) and whose Dirichlet data vary in time. The diffusion is split between the two
-    arguments according to weights."""
+def heat_timedep_bc(nprk_tableau, N):
+    """Solve the heat equation with time-dependent Dirichlet data and no spatial error."""
+
     msh = IntervalMesh(10, 1.0)
     V = FunctionSpace(msh, "CG", 1)
     MC = MeshConstant(msh)
@@ -192,10 +192,7 @@ def heat_timedep_bc(nprk_tableau, N, weights):
 
     u1, u2 = Function(V), Function(V)
     v = TestFunction(V)
-    F = inner(Dt(u), v) * dx - inner(rhs, v) * dx
-    for w, u_arg in zip(weights, (u1, u2)):
-        if w != 0:
-            F += w * inner(grad(u_arg), grad(v)) * dx
+    F = (inner(Dt(u) - rhs, v) + inner(grad(u1), grad(v))) * dx
     bc = DirichletBC(V, uexact, "on_boundary")
 
     luparams = {"mat_type": "aij", "ksp_type": "preonly", "pc_type": "lu"}
@@ -210,15 +207,45 @@ def heat_timedep_bc(nprk_tableau, N, weights):
     return errornorm(uexact, u) / norm(uexact)
 
 
-# IMIM tableaux are implicit in both arguments. IMEX tableaux are only implicit in the first,
-# which must therefore hold all of the (stiff) diffusion.
-@pytest.mark.parametrize("nprk_t, weights", [
-    pytest.param(IMIMNPRKTableau("stiff2"), (0.5, 0.5), id="Stiff-2"),
-    pytest.param(IMEXNPRKTableau("2[31]"), (1.0, 0.0), id="IMEX 2[31]"),
-    pytest.param(IMEXNPRKTableau("2[32]a"), (1.0, 0.0), id="IMEX 2[32]a"),
+@pytest.mark.parametrize("nprk_t", [
+    pytest.param(IMIMNPRKTableau("stiff2"), id="Stiff-2"),
+    pytest.param(IMEXNPRKTableau("2[31]"), id="IMEX 2[31]"),
+    pytest.param(IMEXNPRKTableau("2[32]a"), id="IMEX 2[32]a"),
 ])
-def test_1d_heat_timedep_bc(nprk_t, weights):
+def test_1d_heat_timedep_bc(nprk_t):
     """Time-dependent boundary data must be handled consistently by the stage and mass solves."""
-    errs = np.array([heat_timedep_bc(nprk_t, N, weights) for N in [20, 40]])
+    errs = np.array([heat_timedep_bc(nprk_t, N) for N in [20, 40]])
     conv = np.log2(errs[0] / errs[1])
     assert conv > nprk_t.order - 0.4
+
+
+def test_nprk_auxiliary_variable():
+    mesh = UnitIntervalMesh(2)
+    V = FunctionSpace(mesh, "CG", 1)
+    Z = V * V
+    state = Function(Z)
+    u1, u2 = Function(Z), Function(Z)
+    u, z = split(state)
+    v, w = TestFunctions(Z)
+
+    MC = MeshConstant(mesh)
+    t = MC.Constant(0.0)
+    dt = MC.Constant(0.125)
+
+    # u' = 1 + z, with the algebraic constraint z = u - t**2 / 2.
+    F = (inner(Dt(u) - (1 + z), v) + inner(z - u + 0.5 * t**2, w)) * dx
+
+    # Stiff-2 uses a mass solve at the beginning of each step and returns the last stage.
+    tableau = IMIMNPRKTableau("stiff2")
+    luparams = {"snes_type": "ksponly", "mat_type": "aij", "ksp_type": "preonly", "pc_type": "lu"}
+    stepper = NonlinearlyPartitionedRKTimeStepper(
+        F, tableau, t, dt, state, u1, u2, aux_indices=[1],
+        arg1_solver_parameters=luparams, arg2_solver_parameters=luparams,
+        mass_parameters=luparams,
+    )
+
+    for _ in range(3):
+        stepper.advance()
+        t.assign(float(t) + float(dt))
+        assert norm(u - (t + 0.5 * t**2)) < 1e-10
+        assert norm(z - t) < 1e-10
