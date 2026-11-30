@@ -1,29 +1,24 @@
 Solving the Viscous Burgers' Equation with a Non-Linearly Partitioned RK Scheme
 ===============================================================================
 
-Consider the viscous Burgers' equation
+Here, we demonstrate the method described in "A New Class of Runge-Kutta Methods for Nonlinearly Partitioned Systems"
+by Tommaso Buvoli and Ben S. Southworth, SIAM Journal on Scientific Computing, 2025 https://doi.org/10.1137/24M1638501.
+
+As an example, the viscous Burgers' equation from Section 3 is considered:
 
 .. math::
 
-   \partial_t u + u\, \partial_x u - \epsilon\, \partial_x^2 u = 0
+   \partial_t u + u\, \partial_x u - \epsilon\, \partial_x^2 u = 0.
 
-To demonstrate the non-linearly partitioned RK (NPRK) method, various partitionings are listed and compared in:
-
-Buvoli, Southworth "A New Class of Runge-Kutta Methods for Nonlinearly Partitioned Systems", arXiv 2024
-
-The non-linear partitioning is explained here and implemented in Irksome.
-
-A non-linear partitioning equates the time derivative with an operator taking two arguments, :math:`u_t=F(u,u)`.
+A non-linear partitioning describes the evolution operator as taking two arguments, :math:`u_t=F(u,u)`.
 Each stage of the NPRK scheme treats one argument implicitly and the other explicitly.
-There are many choices of non-linear partitioning, but
+The non-linear partitioning
 
 .. math::
 
    F(u_1, u_2) = - u_2\, \partial_x u_1 + \epsilon\, \partial_x^2 u_1
 
-is selected.
-
-With homogeneous Dirichlet boundary conditions, this equation gives rise to the weak form
+is selected. With homogeneous Dirichlet boundary conditions, this equation gives rise to the weak form
 
 .. math::
 
@@ -36,21 +31,19 @@ with :math:`1000` grid points and the initial condition
 
    u(x,0)=e^{-3x^2}
 
-The timestep :math:`\Delta t=6\cdot 10^{-3}` is selected as the middle of the range tested in the referenced paper.
+The timestep :math:`\Delta t=6\cdot 10^{-3}` is selected as it is the middle of the range tested in the referenced paper.
 
 Import the Firedrake and Irksome objects used in the demo::
 
-   from firedrake import (
-       Constant, DirichletBC, Function, FunctionSpace, IntervalMesh,
-       SpatialCoordinate, TestFunction, dx, exp, inner,
-   )
+   from firedrake import Constant, DirichletBC, Function, FunctionSpace, \
+       IntervalMesh, SpatialCoordinate, TestFunction, dx, exp, inner
    from irksome import Dt, IMEXNPRKTableau, MeshConstant, NonlinearlyPartitionedRKTimeStepper
 
 The NPRK tableaux are implemented in :class:`irksome.tableaux.nprk_tableaux.NPRKTableau`.
 If each argument is treated implicitly on at least one stage, the tableau is considered implicit-implicit (IMIM).
 If only one argument is treated implicitly across all stages, the tableau is implicit-explicit (IMEX).
 IMIM tableaux can be accessed through :class:`irksome.IMIMNPRKTableau` and IMEX through :class:`irksome.IMEXNPRKTableau`.
-For this problem, use the NPRK IMEX Euler tableau::
+For this problem, the simplest choice, Euler, is used::
 
    nprk_tableau = IMEXNPRKTableau("euler")
 
@@ -94,7 +87,7 @@ The NPRK time stepper is initialized by::
 
    stepper = NonlinearlyPartitionedRKTimeStepper(F, nprk_tableau, t, dt, u, u_1, u_2, bcs=bc)
 
-Advance the solution one time step at a time using the :meth:`~.NonlinearlyPartitionedRKTimeStepper.advance` method::
+Advance the solution one time step at a time using the :meth:`~irksome.NonlinearlyPartitionedRKTimeStepper.advance` method::
 
    while float(t) < TMAX:
        if float(t) + float(dt) > TMAX:
