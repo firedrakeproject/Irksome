@@ -1,5 +1,9 @@
 """Classes to implement non-linearly partitioned Runge-Kutta (NPRK) schemes based on
-Buvoli and Southworth."""
+"A New Class of Runge-Kutta Methods for Nonlinearly Partitioned Systems"
+by Buvoli and Southworth, SIAM Journal on Scientific Computing, 2025."""
+
+import warnings
+
 import numpy as np
 
 from firedrake import Function, NonlinearVariationalProblem, NonlinearVariationalSolver
@@ -14,8 +18,8 @@ from .tableaux.nprk_tableaux import NPRKTableau
 
 
 def getFormsNPRK(F, u0, u1, u2, t, dt, *, aux_indices=()):
-    """Generates three forms: one for implicit solves in each of the arguments
-    and one for mass solves"""
+    """Generates three forms: two for implicit solves in each of the two arguments
+    and one for mass solves."""
 
     V = F.arguments()[0].function_space()
     msh = V.mesh()
@@ -56,8 +60,7 @@ def getFormsNPRK(F, u0, u1, u2, t, dt, *, aux_indices=()):
     # Functions for first and second argument of explicit mass solve
     u_arg1, u_arg2 = Function(V), Function(V)
 
-    # During a mass solve, u_stage holds the later stage of the pair.
-    # Solve for differential derivatives and algebraic state values in k.
+    # This logic lets the auxiliary variables be evaluated during the mass solve
     mass_state = u_stage
     aux_components = fields_to_components(V, aux_indices)
     if aux_components:
@@ -98,8 +101,8 @@ class NonlinearlyPartitionedRKTimeStepper:
     :arg mass_parameters: A :class:`dict` of solver parameters that will be used in the mass
                           solves when the operator must be evaluated on previous stages.
     :arg appctx: An optional :class:`dict` containing application context.
-    :arg aux_indices: Zero-based indices of the algebraic fields in the mixed space.
-                      These fields have no time derivative in ``F``.
+    :arg aux_indices: Indices of the algebraic fields in the mixed space. These fields have no
+                      time derivative in ``F``.
     """
 
     def __init__(self, F, nprk_tableau: NPRKTableau, t, dt, u0, u1, u2, bcs=None,
@@ -120,10 +123,20 @@ class NonlinearlyPartitionedRKTimeStepper:
         self.dt = dt
         self.u = u0
         V = u0.function_space()
+
+        # Check auxiliary field indices
         self.aux_indices = tuple(aux_indices) if aux_indices is not None else ()
+
         if any(not isinstance(field, (int, np.integer)) or not 0 <= field < len(V)
                for field in self.aux_indices):
             raise ValueError("aux_indices must contain valid field indices")
+
+        if self.aux_indices and not self.tableau.is_stiffly_accurate:
+            warnings.warn(
+                "A non-stiffly accurate NPRK tableau may leave auxiliary fields "
+                "inconsistent with their algebraic constraints at the end of the time step.",
+                stacklevel=2,
+            )
 
         # preprocess time derivatives
         F = expand_time_derivatives(F, t=t, timedep_coeffs=(u0,))
@@ -145,6 +158,7 @@ class NonlinearlyPartitionedRKTimeStepper:
         bc_time = {t: t + self.c_bc * dt}
         stage_bcs = []
         bcs_mass = []
+
         for bc in bcs:
             try:
                 bc_value = as_ufl(bc._original_arg)
@@ -233,16 +247,24 @@ class NonlinearlyPartitionedRKTimeStepper:
 
     def _evaluate_explicit_pairs(self, stage):
         """Evaluate the mass-solve pairs that are ready after this stage."""
+
         _, c = self.ac
+
         for j, k in self.tableau.expl_solve_dict.get(stage, ()):
+
             self.u_arg1.assign(self.us[j])
             self.u_arg2.assign(self.us[k])
             c.assign(self.tableau.c_values[j])
+
             self.mass_solver.solve()
+
             self.num_mass_nonlinear_iterations += self.mass_solver.snes.getIterationNumber()
             self.num_mass_linear_iterations += self.mass_solver.snes.getLinearSolveIterations()
+
             derivative = self.fs[j, k]
             derivative.assign(self.k)
+
+            # Zero derivative for auxiliary fields
             for field in self.aux_indices:
                 derivative.subfunctions[field].assign(0)
 
@@ -318,6 +340,10 @@ class NonlinearlyPartitionedRKTimeStepper:
     def _finalize_stiffly_accurate(self):
         """Finalize stiffly accurate case by assigning last stage"""
         self.u.assign(self.u_stage)
+
+    # (NOTE): Consistent auxiliary fields could be computed at the end of the step
+    # with another mass solve. For now, this is neglected but a warning is raised
+    # to notify the user.
 
     def solver_stats(self):
         """Returns solver data"""
