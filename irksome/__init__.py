@@ -104,11 +104,9 @@ try:
         RanaLDScheme,
         IRKAuxiliaryOperatorPC,
         IRKAuxiliaryOperatorSNES,
-        IRKSylvesterPC,
-        SylvesterEKSM,
-        SylvesterOperator,
         as_butcher_tableau,
     )
+    from .sylvester import IRKSylvesterPC, SylvesterEKSM, SylvesterOperator
     from .stepper import TimeStepper
 
     __all__ += [
