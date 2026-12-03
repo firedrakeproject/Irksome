@@ -203,16 +203,23 @@ def test_low_rank_rhs():
     assert y.norm() == 0
 
 
-def iterative_inner():
-    return {"ksp_type": "gmres", "ksp_rtol": 1e-12, "pc_type": "jacobi"}
+def iterative_inner(ksp_type="gmres"):
+    params = {"ksp_type": ksp_type, "ksp_rtol": 1e-12, "pc_type": "jacobi"}
+    if ksp_type == "hpddm":
+        params["ksp_hpddm_type"] = "gmres"
+    return params
 
 
-@pytest.mark.skipif(not PETSc.Sys.hasExternalPackage("hpddm"),
-                    reason="PETSc was built without HPDDM")
-def test_fused():
+@pytest.mark.parametrize("ksp_type", [
+    "gmres",
+    pytest.param("hpddm", marks=pytest.mark.skipif(
+        not PETSc.Sys.hasExternalPackage("hpddm"),
+        reason="PETSc was built without HPDDM"))])
+def test_fused(ksp_type):
     """Block solves with K and M give the same result."""
     dts = [0.1] * 2
-    common = dict(sylvester_K=iterative_inner(), sylvester_M=iterative_inner())
+    common = dict(sylvester_K=iterative_inner(ksp_type),
+                  sylvester_M=iterative_inner(ksp_type))
     problem = heat()
     u1, its1, _ = run(problem, sylvester_params(**common), RadauIIA(3), dts)
     u2, its2, stepper = run(problem,

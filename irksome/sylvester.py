@@ -1,4 +1,4 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 
 import numpy
 from scipy.linalg import solve_sylvester
@@ -178,34 +178,6 @@ class SylvesterOperator:
         _set_stages(self._Kx, y)
 
 
-@contextmanager
-def _temporary_options(prefix, values):
-    """Set options in the global database for the duration of the
-    context, restoring the previous values afterwards."""
-    opts = PETSc.Options()
-    old = {}
-    for name, value in values.items():
-        key = prefix + name
-        old[key] = opts.getString(key) if opts.hasName(key) else None
-        opts[key] = value
-    try:
-        yield
-    finally:
-        for key, value in old.items():
-            if value is None:
-                opts.delValue(key)
-            else:
-                opts[key] = value
-
-
-# KSP type -> (HPDDM pseudo-block type, HPDDM variant)
-_PSEUDO_BLOCK_KSP = {
-    PETSc.KSP.Type.CG: ("cg", None),
-    PETSc.KSP.Type.GMRES: ("gmres", None),
-    PETSc.KSP.Type.FGMRES: ("gmres", "flexible"),
-}
-
-
 def _vecs_to_dense(vecs, D):
     for j, v in enumerate(vecs):
         c = D.getDenseColumnVec(j, mode="w")
@@ -262,35 +234,13 @@ class _InnerSolver:
             return nullcontext()
         return dmhooks.add_hooks(self.dm, self, appctx=self.appctx, save=save)
 
-    def setUp(self, fuse: bool = False) -> None:
-        """Configure the KSP from the options and set it up. With fuse,
-        an iterative KSP is replaced by its HPDDM pseudo-block variant, so
-        that :meth:`matSolve` solves all the columns at once."""
+    def setUp(self) -> None:
+        """Configure the KSP from the options and set it up."""
         # first use: only configure (see firedrake.dmhooks.add_hooks)
         with self._hooks(save=False):
             self.ksp.setFromOptions()
-            if fuse:
-                self._use_pseudo_block_ksp()
         with self._hooks():
             self.ksp.setUp()
-
-    def _use_pseudo_block_ksp(self) -> None:
-        ksp_type = self.ksp.getType()
-        if ksp_type in (PETSc.KSP.Type.HPDDM, PETSc.KSP.Type.PREONLY):
-            return
-        if ksp_type not in _PSEUDO_BLOCK_KSP:
-            raise ValueError(f"Cannot apply a KSP of type {ksp_type} to"
-                             " blocks of vectors")
-        if not PETSc.Sys.hasExternalPackage("hpddm"):
-            raise RuntimeError("Applying iterative solves to blocks of"
-                               " vectors needs PETSc with HPDDM")
-        hpddm_type, variant = _PSEUDO_BLOCK_KSP[ksp_type]
-        values = {"ksp_type": PETSc.KSP.Type.HPDDM,
-                  "ksp_hpddm_type": hpddm_type}
-        if variant is not None:
-            values["ksp_hpddm_variant"] = variant
-        with _temporary_options(self.ksp.getOptionsPrefix(), values):
-            self.ksp.setFromOptions()
 
     def solve(self, b: PETSc.Vec, x: PETSc.Vec) -> None:
         with self._hooks():
@@ -332,7 +282,10 @@ class SylvesterEKSP:
     Options, after the prefix of the KSP:
 
     - ``ksp_eksp_fuse`` (default false): apply the solves with K and M to
-      whole blocks of vectors (iterative solvers need PETSc with HPDDM).
+      whole blocks of vectors with :meth:`petsc4py.PETSc.KSP.matSolve`.
+      A direct solver factors once for the block; for an iterative solver,
+      choose a block method with ``ksp_type hpddm``, otherwise PETSc
+      solves column by column.
     - ``ksp_eksp_adaptive_tol`` (default true): increase the relative
       tolerance of iterative solves with K as the residual decreases.
     - ``K_*``, ``M_*``: the solves with K and with M. Default: sparse
@@ -377,8 +330,8 @@ class SylvesterEKSP:
         self.op = op
         self.K_solver = _InnerSolver(ksp, op.K, "K", dm=op.dm, appctx=op.Kctx)
         self.M_solver = _InnerSolver(ksp, op.M, "M", dm=op.dm, appctx=op.Mctx)
-        self.K_solver.setUp(fuse=self.fuse)
-        self.M_solver.setUp(fuse=self.fuse)
+        self.K_solver.setUp()
+        self.M_solver.setUp()
         s = op.S.shape[0]
         self._rhs = [op.K.createVecRight() for _ in range(s)]
         self._work = [op.K.createVecRight() for _ in range(s)]
