@@ -149,11 +149,12 @@ class SylvesterOperator:
     ``x``. The matrix gives :class:`SylvesterEKSP` the matrices K, M and S.
 
     For a differential-algebraic equation, the mass matrix is
-    M = D M1 D with D = diag(I, beta I), where D scales the algebraic
-    degrees of freedom of a single-stage vector by beta. M1 is the matrix
-    that is assembled and that the inner solver factors, so that a change of
-    beta needs neither a new assembly nor a new set-up of the solver. Without
-    algebraic degrees of freedom, D is the identity and M = M1.
+    M = D M1 D. D is the diagonal matrix that multiplies the algebraic
+    degrees of freedom of a single-stage vector by beta and leaves the other
+    degrees of freedom unchanged. M1 is the matrix that is assembled and
+    that the inner solver factors, so that a change of beta needs neither a
+    new assembly nor a new set-up of the solver. Without algebraic degrees
+    of freedom, D is the identity and M = M1.
 
     :arg K: the single-stage matrix K.
     :arg M1: the single-stage matrix M1.
@@ -164,8 +165,9 @@ class SylvesterOperator:
         as geometric multigrid can be used for the solves with K and M1.
     :arg Kctx: the Firedrake application context of the solves with K.
     :arg Mctx: the Firedrake application context of the solves with M1.
-    :arg algebraic_dofs: the local indices of the degrees of freedom that D
-        scales, or ``None`` if D is the identity.
+    :arg algebraic_dofs: the local indices of the degrees of freedom of the
+        algebraic fields, i.e. the fields whose diagonal block of the mass
+        matrix is zero, or ``None`` if there are no algebraic fields.
     """
 
     def __init__(self, K: PETSc.Mat, M1: PETSc.Mat, S: numpy.ndarray,
@@ -246,7 +248,7 @@ class SylvesterOperator:
         _set_stages(self._Kx, y)
 
 
-def _vecs_to_dense(vecs: list, X: PETSc.Mat) -> None:
+def _vecs_to_matdense(vecs: list, X: PETSc.Mat) -> None:
     """Copy vectors into the columns of a dense matrix."""
     for j, v in enumerate(vecs):
         c = X.getDenseColumnVec(j, mode="w")
@@ -254,7 +256,7 @@ def _vecs_to_dense(vecs: list, X: PETSc.Mat) -> None:
         X.restoreDenseColumnVec(j, mode="w", V=c)
 
 
-def _dense_to_vecs(X: PETSc.Mat, vecs: list | None = None) -> list:
+def _matdense_to_vecs(X: PETSc.Mat, vecs: list | None = None) -> list:
     """Copy the columns of a dense matrix into vectors.
 
     :arg X: the dense matrix.
@@ -484,41 +486,41 @@ class SylvesterEKSP:
         """Return ``[M^{-1} K v for v in vecs]``, computed with one block
         solve."""
         op, work = self.op, self._dense_work(len(vecs))
-        _vecs_to_dense(vecs, work["in"])
+        _vecs_to_matdense(vecs, work["in"])
         work["K"] = op.K.matMult(work["in"], result=work["K"])
         op.scale_dense(work["K"], op.Dinv)
         self.M_solver.matSolve(work["K"], work["out"])
         op.scale_dense(work["out"], op.Dinv)
-        return _dense_to_vecs(work["out"])
+        return _matdense_to_vecs(work["out"])
 
     def _block_Kinv_M(self, vecs: list) -> list:
         """Return ``[K^{-1} M v for v in vecs]``, computed with one block
         solve."""
         op, work = self.op, self._dense_work(len(vecs))
-        _vecs_to_dense(vecs, work["in"])
+        _vecs_to_matdense(vecs, work["in"])
         op.scale_dense(work["in"], op.D)
         work["M"] = op.M1.matMult(work["in"], result=work["M"])
         op.scale_dense(work["M"], op.D)
         self.K_solver.matSolve(work["M"], work["out"])
-        return _dense_to_vecs(work["out"])
+        return _matdense_to_vecs(work["out"])
 
     def _block_Minv(self, vecs: list, out: list) -> None:
         """Compute ``out[i] = M^{-1} vecs[i]`` with one block solve."""
         op, work = self.op, self._dense_work(len(vecs))
-        _vecs_to_dense(vecs, work["in"])
+        _vecs_to_matdense(vecs, work["in"])
         op.scale_dense(work["in"], op.Dinv)
         self.M_solver.matSolve(work["in"], work["out"])
         op.scale_dense(work["out"], op.Dinv)
-        _dense_to_vecs(work["out"], out)
+        _matdense_to_vecs(work["out"], out)
 
-    def _images_under(self, apply, apply_block, vecs: list) -> list:
-        """Return the images of ``vecs`` under an operator.
+    def _apply_to_vecs(self, apply, apply_block, vecs: list) -> list:
+        """Apply an operator to each vector of a list.
 
         :arg apply: the operator applied to one vector, ``apply(v, y)``.
-        :arg apply_block: the operator applied to a list of vectors, used if
-            the solves are fused.
+        :arg apply_block: the operator applied to a list of vectors at once,
+            which is used if the solves are fused.
         :arg vecs: the vectors.
-        :returns: the list of images.
+        :returns: the list of results, one for each vector.
         """
         if self.fuse:
             return apply_block(vecs)
@@ -575,14 +577,14 @@ class SylvesterEKSP:
 
     def _extend_with_Kinv_M(self, nb: int, offset: int) -> None:
         """Append K^{-1} M times the last block of the basis to the basis."""
-        images = self._images_under(self._apply_Kinv_M, self._block_Kinv_M,
-                                    self.basis[-nb:])
+        images = self._apply_to_vecs(self._apply_Kinv_M, self._block_Kinv_M,
+                                     self.basis[-nb:])
         _append_to_basis(self.basis, images, offset, self.L, self.H)
 
     def _extend_with_Minv_K(self, nb: int, offset: int) -> None:
         """Append M^{-1} K times the last block of the basis to the basis."""
-        images = self._images_under(self._apply_Minv_K, self._block_Minv_K,
-                                    self.basis[-nb:])
+        images = self._apply_to_vecs(self._apply_Minv_K, self._block_Minv_K,
+                                     self.basis[-nb:])
         _append_to_basis(self.basis, images, offset, self.H, self.L)
 
     def _solve_projected(self, nb: int, nvec: int) -> numpy.ndarray:

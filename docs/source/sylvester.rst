@@ -48,7 +48,7 @@ preconditioner, so that a change of the time step is followed.
 The extended Krylov subspace method
 -----------------------------------
 
-The Sylvester equation is solved by :class:`~irksome.SylvesterEKSP`, a
+The Sylvester equation is solved by :class:`~irksome.sylvester.SylvesterEKSP`, a
 PETSc Python KSP that implements the extended Krylov subspace method
 [DruskinKnizhnerman1998]_ [Simoncini2007]_ [AlDaasGould2026]_.  With
 :math:`\hat K = M^{-1} K_\sigma` and :math:`\hat B = M^{-1} B`, it
@@ -193,7 +193,7 @@ stops:
    projected equation and costs nothing.  It is the norm of the
    residuals of the columns of :math:`\hat B`, each relative to the norm
    of its column.  This is the default convergence test of
-   :class:`~irksome.SylvesterEKSP`.
+   :class:`~irksome.sylvester.SylvesterEKSP`.
 
 Because EKSM is not a fixed linear operator, the outer Krylov method
 must be a flexible one, such as FGMRES.  The preconditioner applies the
@@ -225,7 +225,7 @@ preconditioner.
        for differential-algebraic equations.
    * - ``ksp_*``
      - ``rtol`` ``1e-8``, ``max_it`` ``100``
-     - The Sylvester solve, by default :class:`~irksome.SylvesterEKSP`.
+     - The Sylvester solve, by default :class:`~irksome.sylvester.SylvesterEKSP`.
    * - ``ksp_eksp_fuse``
      - ``false``
      - Apply the inner solves to blocks of vectors with ``KSPMatSolve``.
