@@ -39,7 +39,8 @@ only solves with :math:`K_\sigma` and with :math:`M`.  For a linear
 problem with constant coefficients the Sylvester equation is the stage
 system, thus the preconditioner is a solver.  For a nonlinear problem
 the preconditioner uses one Jacobian for all the stages, which is
-evaluated again at each Newton iteration.
+evaluated again at each Newton iteration.  The method and all its
+options are described in the manual page :doc:`/sylvester`.
 
 We set up the problem as in the other demos, on a mesh hierarchy so
 that we can use geometric multigrid later::

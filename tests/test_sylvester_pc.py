@@ -219,7 +219,7 @@ def test_low_rank_rhs():
     u, its, stepper = run(problem, sylvester_params(), RadauIIA(3), [0.1])
     pc = get_pc(stepper)
     assert pc.rank == 1
-    assert pc.ksp.getPythonContext().rank == 1
+    assert pc.ksp.getPythonContext().block_size == 1
     ulu, _, _ = run(problem, lu_params(), RadauIIA(3), [0.1])
     assert errornorm(ulu, u) < 1e-9 * norm(ulu)
 

@@ -4,7 +4,8 @@ Navier-Stokes equations with a Sylvester-equation preconditioner
 This demo solves the unsteady incompressible Navier-Stokes equations
 with a fully implicit Runge-Kutta method, and solves the stage systems
 with :class:`~irksome.IRKSylvesterPC`.  See the heat equation demo
-(:doc:`demo_heat_sylvester.py`) for the idea of the preconditioner.
+(:doc:`demo_heat_sylvester.py`) for the idea of the preconditioner,
+and the manual page :doc:`/sylvester` for the details.
 Here we show two more features: the treatment of the pressure, which
 has no time derivative, and iterative inner solvers for a saddle point
 problem: monolithic multigrid with Vanka relaxation for
@@ -29,8 +30,9 @@ pressure has no time derivative, and the mass matrix :math:`M` is
 singular.  :class:`~irksome.IRKSylvesterPC` finds the fields without a time
 derivative and changes the pressure unknowns and the divergence
 equations of the stage system with the matrix :math:`I + \beta
-S_\sigma`.  This change is exact.  The Sylvester equation then has the
-invertible matrix
+S_\sigma`.  This matrix is invertible, so the transformed equation is
+equivalent to the original one, not an approximation of it.  The
+Sylvester equation then has the invertible matrix
 
 .. math::
 

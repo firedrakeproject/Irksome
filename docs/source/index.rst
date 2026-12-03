@@ -94,9 +94,18 @@ to deploy more efficient methods:
    demos/demo_heat_mg.py
    demos/demo_heat_mg_dg.py
    demos/demo_heat_rana.py
+   demos/demo_dirk_parameters.py
+
+The Sylvester-equation preconditioner needs only solves with a
+backward Euler matrix and with the mass matrix, whatever the number
+of stages.  It is described in its own page and shown in two demos:
+
+.. toctree::
+   :maxdepth: 1
+
+   sylvester
    demos/demo_heat_sylvester.py
    demos/demo_nse_sylvester.py
-   demos/demo_dirk_parameters.py
 
 We now have support for DIRKs:
 
