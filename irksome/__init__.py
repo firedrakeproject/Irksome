@@ -106,7 +106,7 @@ try:
         IRKAuxiliaryOperatorSNES,
         as_butcher_tableau,
     )
-    from .sylvester import IRKSylvesterPC, SylvesterEKSM, SylvesterOperator
+    from .sylvester import IRKSylvesterPC, SylvesterEKSP, SylvesterOperator
     from .stepper import TimeStepper
 
     __all__ += [
@@ -122,7 +122,7 @@ try:
         "IRKAuxiliaryOperatorPC",
         "IRKAuxiliaryOperatorSNES",
         "IRKSylvesterPC",
-        "SylvesterEKSM",
+        "SylvesterEKSP",
         "SylvesterOperator",
         "TimeStepper",
         "RanaDUScheme",

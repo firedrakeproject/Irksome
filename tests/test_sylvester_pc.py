@@ -215,8 +215,10 @@ def test_fused():
     common = dict(sylvester_K=iterative_inner(), sylvester_M=iterative_inner())
     problem = heat()
     u1, its1, _ = run(problem, sylvester_params(**common), RadauIIA(3), dts)
-    u2, its2, _ = run(problem, sylvester_params(sylvester_fuse=True, **common),
-                      RadauIIA(3), dts)
+    u2, its2, stepper = run(problem,
+                            sylvester_params(sylvester_ksp_eksp_fuse=True, **common),
+                            RadauIIA(3), dts)
+    assert get_pc(stepper).ksp.getPythonContext().fuse
     assert its1 == its2
     assert errornorm(u1, u2) < 1e-9 * norm(u1)
 

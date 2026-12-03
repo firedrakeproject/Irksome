@@ -114,7 +114,7 @@ multigrid for :math:`K_\sigma`, and conjugate gradients with Jacobi
 preconditioning for :math:`M`.  The inner tolerances must be tight
 enough for the EKSM tolerance.  By default the tolerance of the
 :math:`K_\sigma` solves increases as EKSM converges
-(``sylvester_adaptive_tol``)::
+(``sylvester_ksp_eksp_adaptive_tol``)::
 
   params["sylvester_K"] = {"ksp_type": "cg",
                            "ksp_rtol": 1e-10,
