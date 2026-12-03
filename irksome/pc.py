@@ -731,7 +731,10 @@ class SylvesterEKSM:
             _extend_basis(Kmult, V, V[-nb:], (2 * i + 1) * nb, H, L,
                           block_op=block_Kmult)
 
-            # Projected equation T Y + Y S^T = c, T = V^T M^{-1} K V
+            # Projected equation T Y + Y S^T = c, T = V^T M^{-1} K V.
+            # T, S and c are small dense matrices built from inner products
+            # of distributed vectors, so every rank has the same copy and
+            # solves the same projected equation.
             nvec = (2 * i + 2) * nb
             T = numpy.linalg.solve(L[:nvec, :nvec].T, H[:nvec + nb, :nvec].T).T
             self._y = solve_sylvester(T[:nvec, :nvec], S.T, c[:nvec])
@@ -830,12 +833,15 @@ class IRKSylvesterPC(PCBase):
     If some fields have no time derivative (a DAE, e.g. the pressure of
     the incompressible Navier-Stokes equations), M is singular. The
     preconditioner then changes the algebraic unknowns and the constraint
-    equations with I + beta S, which is exact, and M is replaced by the
-    invertible matrix M_beta = M + beta (the blocks of K that couple to the
-    algebraic fields). This needs the algebraic-algebraic block of K to be
-    zero. M_beta = D M_1 D with D = diag(I, beta I), so the solver is set up
-    for M_1, which does not depend on beta or on the time step, and beta
-    enters through diagonal scalings.
+    equations with C = I + beta S, and M is replaced by the invertible
+    matrix M_beta = M + beta (the blocks of K that couple to the algebraic
+    fields). This needs the algebraic-algebraic block of K to be zero.
+    C is invertible, so the transformed equation is equivalent to the
+    original one, not an approximation of it: for a linear problem with
+    constant coefficients the preconditioner is still a solver.
+    M_beta = D M_1 D with D = diag(I, beta I), so the solver is set up for
+    M_1, which does not depend on beta or on the time step, and beta enters
+    through diagonal scalings.
 
     Before the solve, the right-hand side (the n x s matrix R) is replaced
     by its truncated singular value decomposition. The singular values
