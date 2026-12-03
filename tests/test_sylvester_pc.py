@@ -2,13 +2,15 @@ import pytest
 from firedrake import (
     Constant, DirichletBC, Function, FunctionSpace, RectangleMesh,
     SpatialCoordinate, TestFunction, TestFunctions, UnitSquareMesh,
-    VectorFunctionSpace, as_vector, div, dot, dx, errornorm, exp, grad,
-    inner, norm, pi, sin, split
+    VectorFunctionSpace, as_vector, derivative, div, dot, dx, errornorm,
+    exp, grad, inner, norm, pi, sin, split
 )
 from firedrake.petsc import PETSc
+from ufl.algorithms import expand_derivatives
 from irksome import (
     Dt, GaussLegendre, MeshConstant, RadauIIA, TimeStepper
 )
+from irksome.sylvester import nonzero_blocks
 from irksome.tools import AI, IA
 
 
@@ -150,9 +152,37 @@ def test_channel(convection):
     ulu, _, _ = run(problem, lu_params(convection), RadauIIA(2), dts)
     u, its, stepper = run(problem, sylvester_params(convection), RadauIIA(2), dts)
     assert get_pc(stepper).algebraic_fields == [1]
+    # M_1 has no coefficients: the convection term does not couple to p
+    assert get_pc(stepper)._M_constant
     if not convection:
         assert its == [1, 1]
     assert errornorm(ulu, u) < 1e-8 * norm(ulu)
+
+
+def test_nonzero_blocks():
+    """The pressure-pressure block of the Navier-Stokes Jacobian is zero."""
+    msh = UnitSquareMesh(2, 2)
+    W = VectorFunctionSpace(msh, "CG", 2) * FunctionSpace(msh, "CG", 1)
+    up = Function(W)
+    u, p = split(up)
+    v, q = TestFunctions(W)
+    F = (inner(grad(u), grad(v)) * dx + inner(dot(grad(u), u), v) * dx
+         - p * div(v) * dx - div(u) * q * dx)
+    J = expand_derivatives(derivative(F, up))
+    assert nonzero_blocks(J) == {(0, 0), (0, 1), (1, 0)}
+
+
+def test_algebraic_block_not_zero():
+    """A Jacobian with a nonzero algebraic-algebraic block is rejected."""
+    def penalised():
+        F, up, bcs, t, dt = channel()()
+        p = split(up)[1]
+        q = TestFunctions(up.function_space())[1]
+        return F + Constant(1e-3) * p * q * dx, up, bcs, t, dt
+
+    with pytest.raises(PETSc.Error) as e:
+        run(penalised, sylvester_params(), RadauIIA(2), [0.1])
+    assert isinstance(e.value.__cause__, NotImplementedError)
 
 
 def test_time_step_change():

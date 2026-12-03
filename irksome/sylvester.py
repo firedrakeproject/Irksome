@@ -2,6 +2,7 @@ from contextlib import nullcontext
 
 import numpy
 from scipy.linalg import solve_sylvester
+from ufl import Form
 from ufl.algorithms import expand_derivatives
 
 from firedrake import (
@@ -14,6 +15,7 @@ from firedrake.petsc import PETSc
 
 from .stage_derivative import StageDerivativeTimeStepper
 from .stage_value import StageValueTimeStepper
+from .tools import fields_to_components
 from .ufl.deriv import expand_time_derivatives
 from .ufl.manipulation import (
     remove_time_derivatives, split_time_derivative_terms
@@ -197,6 +199,29 @@ def _dense_to_vecs(D, vecs=None):
             c.copy(vecs[j])
         D.restoreDenseColumnVec(j, mode="r", V=c)
     return vecs
+
+
+def nonzero_blocks(form: Form) -> set[tuple[int, int]]:
+    """Return the indices of the blocks of a bilinear form that are not zero.
+
+    Parameters
+    ----------
+    form
+        A bilinear form on a function space that can be mixed. The
+        derivatives in the form must already be applied, for example with
+        :func:`ufl.algorithms.expand_derivatives`. :func:`split_form`
+        restricts the arguments to each block before it applies the
+        derivatives, and UFL does not always simplify the result to zero.
+
+    Returns
+    -------
+    set[tuple[int, int]]
+        The pairs ``(i, j)`` of test and trial field indices for which the
+        block of the form is not empty. The index of a function space with
+        one field is 0.
+    """
+    return {(i or 0, j or 0) for (i, j), f in split_form(form)
+            if not f.empty()}
 
 
 class _InnerSolver:
@@ -654,7 +679,8 @@ class IRKSylvesterPC(PCBase):
         self.ksp = None
         # numerical rank of the last right-hand side
         self.rank = None
-        self._M_fixed = False
+        # True if M does not change, so that it is assembled only once
+        self._M_constant = False
         self._normM = None
         self._alg_dofs = None
         self._stage_vecs = None
@@ -730,8 +756,12 @@ class IRKSylvesterPC(PCBase):
         self.constraint_scale = opts.getReal("constraint_scale", 1e-2)
 
     def _mass_and_jacobian_forms(self):
-        """The Jacobians of the time-derivative part of the stepper's form
-        (M) and of the rest (J), with respect to u0."""
+        """Return the Jacobians, with respect to u0, of the time-derivative
+        part of the stepper's form (M) and of the rest of it (J).
+
+        The derivatives are applied, so that :func:`nonzero_blocks` finds
+        the zero blocks and the coefficients of the forms are only those
+        that the Jacobians depend on."""
         stepper = self.stepper
         u0 = stepper.u0
         split = split_time_derivative_terms(stepper.F, stepper.t,
@@ -741,39 +771,41 @@ class IRKSylvesterPC(PCBase):
         remainder = expand_time_derivatives(split.remainder, t=stepper.t,
                                             timedep_coeffs=(u0,))
         Jform = derivative(remainder, u0)
-        return Mform, Jform
+        return expand_derivatives(Mform), expand_derivatives(Jform)
 
     @staticmethod
     def _find_algebraic_fields(V, Mform) -> list:
-        """The fields of V without a time derivative: their diagonal block
-        of M is empty. (split_form gives the indices (None, None) for a
-        single field.)"""
-        has_dt = {idx[0] or 0 for idx, f in split_form(Mform)
-                  if idx[0] == idx[1] and not f.empty()}
-        return [i for i in range(len(V)) if i not in has_dt]
+        """Return the fields of V that have no time derivative, i.e. the
+        fields whose diagonal block of M is zero."""
+        blocks = nonzero_blocks(Mform)
+        return [i for i in range(len(V)) if (i, i) not in blocks]
 
     def _algebraic_coupling(self, V, Jform):
-        """The blocks of J that couple to the algebraic fields. They are
-        built from the algebraic test function and from the algebraic trial
-        function, so that UFL drops the other terms."""
+        """Return the blocks of J that couple to the algebraic fields. The
+        form is built from the algebraic test function and from the
+        algebraic trial function, so that UFL drops the other terms."""
         alg = self.algebraic_fields
-        if any(idx[0] in alg and idx[1] in alg and not f.empty()
-               for idx, f in split_form(expand_derivatives(Jform))):
+        if any(i in alg and j in alg for i, j in nonzero_blocks(Jform)):
             raise NotImplementedError(
                 "IRKSylvesterPC needs the algebraic-algebraic block of"
                 " the Jacobian to be zero")
-        field_of = numpy.repeat(numpy.arange(len(V)),
-                                [Vi.value_size for Vi in V])
+        ncomp = sum(Vi.value_size for Vi in V)
 
         def restrict(w, fields):
-            return as_vector([w[k] if field_of[k] in fields else 0
-                              for k in range(len(field_of))])
+            keep = fields_to_components(V, fields)
+            return as_vector([w[k] if k in keep else 0
+                              for k in range(ncomp)])
 
         test, trial = Jform.arguments()
         diff = [i for i in range(len(V)) if i not in alg]
-        return (replace(Jform, {test: restrict(test, alg)})
-                + replace(Jform, {test: restrict(test, diff),
-                                  trial: restrict(trial, alg)}))
+        coupling = (replace(Jform, {test: restrict(test, alg)})
+                    + replace(Jform, {test: restrict(test, diff),
+                                      trial: restrict(trial, alg)}))
+        # The restricted arguments can occur under derivatives, e.g.
+        # grad([0, 0, q]). Applying the derivatives removes the zero
+        # components, so that the coefficients of the form are only those
+        # that the coupling blocks depend on.
+        return expand_derivatives(coupling)
 
     def _create_matrices(self, pc, octx, prefix, Kform, Mform, bcs) -> None:
         opts = PETSc.Options(prefix)
@@ -792,8 +824,9 @@ class IRKSylvesterPC(PCBase):
         self._assemble_K = self.Kctx._assembler_jac.assemble
         self.M = self.Mctx._assembler_jac.allocate()
         self._assemble_M = self.Mctx._assembler_jac.assemble
-        # M is assembled again only if it can change
-        self._M_fixed = self._is_fixed(Mform)
+        # The derivatives in Mform are applied (see _mass_and_jacobian_forms).
+        # M does not change if Mform has no coefficients and no constants.
+        self._M_constant = not Mform.coefficients() and not Mform.constants()
 
     def _create_ksp(self, pc, P, prefix) -> PETSc.KSP:
         opmat = PETSc.Mat().createPython(P.getSizes(), self.op, comm=pc.comm)
@@ -810,12 +843,6 @@ class IRKSylvesterPC(PCBase):
         if self.residual == "outer":
             ksp.setConvergenceTest(self._converged_outer)
         return ksp
-
-    def _is_fixed(self, form):
-        """True if the form has no coefficients and no constants, so that
-        it does not change."""
-        form = expand_derivatives(form)
-        return not form.coefficients() and not form.constants()
 
     def _stage_weights(self):
         """(w0, w) such that the linearisation state is
@@ -878,7 +905,7 @@ class IRKSylvesterPC(PCBase):
         if self.linearisation != "start":
             self._update_state()
         self._set_time_step()
-        if not self._M_fixed:
+        if not self._M_constant:
             self._assemble_M(tensor=self.M)
         self._assemble_K(tensor=self.K)
 
