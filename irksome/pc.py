@@ -984,8 +984,9 @@ class IRKSylvesterPC(PCBase):
 
         if self.algebraic_fields:
             rstart = self.K.petscmat.getOwnershipRange()[0]
+            _, field_ises, _ = V.dm.createFieldDecomposition()
             self._alg_dofs = numpy.concatenate(
-                [V.field_ises[i].getIndices() - rstart
+                [field_ises[i].getIndices() - rstart
                  for i in self.algebraic_fields])
 
         self._assemble_M(tensor=self.M)

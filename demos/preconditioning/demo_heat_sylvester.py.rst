@@ -2,11 +2,14 @@ Preconditioning by a Sylvester equation
 =======================================
 
 This demo solves the stage system of a fully implicit Runge-Kutta
-method with :class:`.IRKSylvesterPC`, which needs only solves with a
-backward Euler matrix and with the mass matrix, whatever the number of
-stages.  We use the heat equation on :math:`\Omega = [0,10] \times
-[0,10]`, with boundary :math:`\Gamma`, as in the other preconditioning
-demos:
+method with :class:`~irksome.IRKSylvesterPC`, which needs only solves with
+:math:`K + \sigma M` and with the mass matrix :math:`M`, whatever the
+number of stages.  Here :math:`K` is the stiffness matrix and
+:math:`\sigma > 0` is a shift chosen below; :math:`K + \sigma M` is,
+up to the factor :math:`\sigma`, the matrix :math:`M + h K` of one
+backward Euler step with time step :math:`h = 1/\sigma`.  We use the
+heat equation on :math:`\Omega = [0,10] \times [0,10]`, with boundary
+:math:`\Gamma`, as in the other preconditioning demos:
 
 .. math::
 
@@ -30,8 +33,7 @@ the stage system is the Sylvester equation
    K_\sigma = K + \sigma M, \quad S_\sigma = (\Delta t A)^{-1} - \sigma I,
 
 where :math:`\sigma` is the smallest real part of the eigenvalues of
-:math:`(\Delta t A)^{-1}`.  :math:`K_\sigma` is a backward Euler matrix
-with the time step :math:`1/\sigma`.  The preconditioner solves this
+:math:`(\Delta t A)^{-1}`.  The preconditioner solves this
 equation with the extended Krylov subspace method (EKSM), which needs
 only solves with :math:`K_\sigma` and with :math:`M`.  For a linear
 problem with constant coefficients the Sylvester equation is the stage
@@ -121,6 +123,9 @@ enough for the EKSM tolerance.  By default the tolerance of the
                            "ksp_rtol": 1e-10,
                            "pc_type": "jacobi"}
 
+We restart from the initial condition at :math:`t = 0`::
+
+  t.assign(0.0)
   u.interpolate(uexact)
   stepper = TimeStepper(F, butcher_tableau, t, dt, u, bcs=bc,
                         solver_parameters=params)
