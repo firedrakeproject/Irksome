@@ -178,6 +178,7 @@ def test_variable_derivative_of_time_derivative_split(V):
     u = Coefficient(V)
     v = TestFunction(V)
     q = variable(Dt(u[0]))
-    split = split_time_derivative_terms(inner(diff(q, q), v[0])*dx, timedep_coeffs=(u,))
-    assert split.remainder.empty()
-    assert not split.time.empty()
+    for expr in (diff(q, q), diff(u[0]**2, q)):
+        split = split_time_derivative_terms(inner(expr, v[0])*dx, timedep_coeffs=(u,))
+        assert split.remainder.empty()
+        assert not split.time.empty()

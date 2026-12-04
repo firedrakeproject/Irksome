@@ -250,7 +250,7 @@ class TimeDerivativePart(DAGTraverser):
         f, var = o.ufl_operands
         time, rest = self(f)
         if time is None:
-            return None, o
+            return (None, o) if self(var)[0] is None else (o, None)
         return o._ufl_expr_reconstruct_(time, var), None if rest is None else o._ufl_expr_reconstruct_(rest, var)
 
     @process.register(TimeDerivative)
