@@ -11,7 +11,7 @@ from itertools import chain
 from operator import or_
 from typing import NamedTuple, Sequence, FrozenSet
 
-from ufl import derivative, replace
+from ufl import derivative
 from ufl.algorithms import expand_derivatives
 from ufl.algorithms.analysis import extract_coefficients, extract_type
 from ufl.corealg.traversal import traverse_unique_terminals
@@ -194,8 +194,9 @@ def summands(o: Expr) -> FrozenSet[Expr]:
 
 
 class TimeDerivativePart(DAGTraverser):
-    """Return the part of an expression that is linear in its time derivatives,
-       or None if the expression has no time derivative.
+    """Split an expression into (time_derivative_part, rest), where the first
+       part is linear in the time derivatives and the second part has none.
+       A part that vanishes is returned as None.
     """
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -206,29 +207,47 @@ class TimeDerivativePart(DAGTraverser):
     def process(self, o):
         return super().process(o)
 
+    @staticmethod
+    def _zero(o):
+        return Zero(o.ufl_shape, o.ufl_free_indices, o.ufl_index_dimensions)
+
+    def _reconstruct(self, o, parts):
+        if all(time is None for time, _ in parts):
+            return None, o
+        time = o._ufl_expr_reconstruct_(*(op if t is None else t for op, (t, _) in zip(o.ufl_operands, parts)))
+        rest = o._ufl_expr_reconstruct_(*(self._zero(op) if r is None else r for op, (_, r) in zip(o.ufl_operands, parts)))
+        return time, None if isinstance(rest, Zero) else rest
+
     @process.register(Expr)
     def generic(self, o):
-        parts = [self(op) for op in o.ufl_operands]
-        if all(p is None for p in parts):
-            return None
-        return o._ufl_expr_reconstruct_(*(op if p is None else p for op, p in zip(o.ufl_operands, parts)))
+        return self._reconstruct(o, [self(op) for op in o.ufl_operands])
 
     @process.register(Sum)
     def sum_(self, o):
-        parts = [p for p in map(self, o.ufl_operands) if p is not None]
-        return sum(parts[1:], parts[0]) if parts else None
+        parts = [self(op) for op in o.ufl_operands]
+        times = [t for t, _ in parts if t is not None]
+        rests = [r for _, r in parts if r is not None]
+        return (sum(times[1:], times[0]) if times else None,
+                sum(rests[1:], rests[0]) if rests else None)
 
     @process.register(ListTensor)
     def list_tensor(self, o):
         parts = [self(op) for op in o.ufl_operands]
-        if all(p is None for p in parts):
-            return None
-        return o._ufl_expr_reconstruct_(*(Zero(op.ufl_shape, op.ufl_free_indices, op.ufl_index_dimensions) if p is None else p
-                                          for op, p in zip(o.ufl_operands, parts)))
+        if all(time is None for time, _ in parts):
+            return None, o
+        return self._reconstruct(o, [(self._zero(op) if t is None else t, r) for op, (t, r) in zip(o.ufl_operands, parts)])
+
+    @process.register(Variable)
+    def variable(self, o):
+        expr, label = o.ufl_operands
+        time, rest = self(expr)
+        if time is None:
+            return None, o
+        return o._ufl_expr_reconstruct_(time, label), None if rest is None else o._ufl_expr_reconstruct_(rest, label)
 
     @process.register(TimeDerivative)
     def time_derivative(self, o):
-        return o
+        return o, None
 
 
 def split_time_derivative_terms(form: BaseForm,
@@ -267,11 +286,10 @@ def split_time_derivative_terms(form: BaseForm,
             if len(tcoeffs) == 0:
                 rest.append(term)
             else:
-                time_part = time_extractor(term)
+                time_part, rest_part = time_extractor(term)
                 time.append(time_part)
-                if time_part != term:
-                    dts = extract_type(term, TimeDerivative)
-                    rest.append(replace(term, {d: Zero(d.ufl_shape, d.ufl_free_indices, d.ufl_index_dimensions) for d in dts}))
+                if rest_part is not None:
+                    rest.append(rest_part)
         if len(rest):
             rest_terms.append(integral.reconstruct(integrand=sum(rest)))
         if len(time):
