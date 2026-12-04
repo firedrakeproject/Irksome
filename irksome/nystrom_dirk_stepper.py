@@ -61,6 +61,8 @@ def getFormDIRKNystrom(F, ks, tableau, t, dt, u0, ut0, bcs=None, bc_type=None, k
         # subdiagonal values from Abar in the Nystrom Tableau and
         # d_val should include the diagonal value from Abar
         for bc in bcs:
+            if not isinstance(bc, backend_cls.DirichletBC):
+                raise NotImplementedError("DIRKNystromTimeStepper only supports DirichletBC")
             bcarg = bc._original_arg
             if bcarg == 0:
                 # Homogeneous BC, just zero out stage dofs
@@ -79,6 +81,8 @@ def getFormDIRKNystrom(F, ks, tableau, t, dt, u0, ut0, bcs=None, bc_type=None, k
         # and augment with the final time reconstruction; this is
         # handled by AABbar and CCone in the later code
         for bc in bcs:
+            if not isinstance(bc, backend_cls.DirichletBC):
+                raise NotImplementedError("DIRKNystromTimeStepper only supports DirichletBC")
             bcarg = bc._original_arg
             if bcarg == 0:
                 # Homogeneous BC, just zero out stage dofs
@@ -105,7 +109,7 @@ class DIRKNystromTimeStepper:
                  bc_type=None,
                  backend: str = "firedrake",
                  **kwargs):
-        backend_cls = get_backend(backend)
+        self._backend = backend_cls = get_backend(backend)
         if not isinstance(tableau, NystromTableau):
             tableau = butcher_to_nystrom(tableau)
         assert tableau.is_diagonally_implicit
@@ -145,6 +149,7 @@ class DIRKNystromTimeStepper:
 
         V = backend_cls.get_function_space(u0)
         self.V = V
+        self.F = F
         self.u0 = u0
         self.ut0 = ut0
         self.t = t
