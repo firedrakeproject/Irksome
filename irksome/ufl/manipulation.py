@@ -21,7 +21,7 @@ from ufl.classes import (
     Conj, Cross, Derivative, Division, Dot, Expr, FacetAvg,
     Form, FormSum, Indexed, IndexSum, Inner, Integral,
     ListTensor, MultiIndex, NegativeRestricted, Outer, PositiveRestricted,
-    Product, Sum, Variable,
+    Product, Sum, Variable, VariableDerivative, Zero,
 )
 
 from .deriv import TimeDerivative
@@ -193,6 +193,71 @@ def summands(o: Expr) -> FrozenSet[Expr]:
         return frozenset([o])
 
 
+class TimeDerivativePart(DAGTraverser):
+    """Split an expression into (time_derivative_part, rest), where the first
+       part is linear in the time derivatives and the second part has none.
+       A part that vanishes is returned as None.
+    """
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+
+    # Work around singledispatchmethod inheritance issue;
+    # see https://bugs.python.org/issue36457.
+    @singledispatchmethod
+    def process(self, o):
+        return super().process(o)
+
+    @staticmethod
+    def _zero(o):
+        return Zero(o.ufl_shape, o.ufl_free_indices, o.ufl_index_dimensions)
+
+    def _reconstruct(self, o, parts):
+        if all(time is None for time, _ in parts):
+            return None, o
+        time = o._ufl_expr_reconstruct_(*(op if t is None else t for op, (t, _) in zip(o.ufl_operands, parts)))
+        rest = o._ufl_expr_reconstruct_(*(self._zero(op) if r is None else r for op, (_, r) in zip(o.ufl_operands, parts)))
+        return time, None if isinstance(rest, Zero) else rest
+
+    @process.register(Expr)
+    def generic(self, o):
+        return self._reconstruct(o, [self(op) for op in o.ufl_operands])
+
+    @process.register(Sum)
+    def sum_(self, o):
+        parts = [self(op) for op in o.ufl_operands]
+        times = [t for t, _ in parts if t is not None]
+        rests = [r for _, r in parts if r is not None]
+        return (sum(times[1:], times[0]) if times else None,
+                sum(rests[1:], rests[0]) if rests else None)
+
+    @process.register(ListTensor)
+    def list_tensor(self, o):
+        parts = [self(op) for op in o.ufl_operands]
+        if all(time is None for time, _ in parts):
+            return None, o
+        return self._reconstruct(o, [(self._zero(op) if t is None else t, r) for op, (t, r) in zip(o.ufl_operands, parts)])
+
+    @process.register(Variable)
+    def variable(self, o):
+        expr, label = o.ufl_operands
+        time, rest = self(expr)
+        if time is None:
+            return None, o
+        return o._ufl_expr_reconstruct_(time, label), None if rest is None else o._ufl_expr_reconstruct_(rest, label)
+
+    @process.register(VariableDerivative)
+    def variable_derivative(self, o):
+        f, var = o.ufl_operands
+        time, rest = self(f)
+        if time is None:
+            return (None, o) if self(var)[0] is None else (o, None)
+        return o._ufl_expr_reconstruct_(time, var), None if rest is None else o._ufl_expr_reconstruct_(rest, var)
+
+    @process.register(TimeDerivative)
+    def time_derivative(self, o):
+        return o, None
+
+
 def split_time_derivative_terms(form: BaseForm,
                                 t: Expr = None,
                                 timedep_coeffs: Sequence[Coefficient] = ()
@@ -218,6 +283,7 @@ def split_time_derivative_terms(form: BaseForm,
         form = sum(w*f for w, f in zip(weights, components) if isinstance(f, Form))
 
     mapper = TimeDerivativeChecker(t, timedep_coeffs)
+    time_extractor = TimeDerivativePart()
     rest_terms = []
     time_terms = []
     for integral in form.integrals():
@@ -228,7 +294,10 @@ def split_time_derivative_terms(form: BaseForm,
             if len(tcoeffs) == 0:
                 rest.append(term)
             else:
-                time.append(term)
+                time_part, rest_part = time_extractor(term)
+                time.append(time_part)
+                if rest_part is not None:
+                    rest.append(rest_part)
         if len(rest):
             rest_terms.append(integral.reconstruct(integrand=sum(rest)))
         if len(time):
