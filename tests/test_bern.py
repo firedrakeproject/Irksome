@@ -8,6 +8,7 @@ from firedrake import (BrokenElement, DirichletBC, FacetNormal, FiniteElement,
                        triangle)
 from firedrake.petsc import PETSc
 from irksome import Dt, GaussLegendre, MeshConstant, RadauIIA, TimeStepper
+from irksome.stage_value import to_coefficients
 
 lu_params = {
     "snes_type": "ksponly",
@@ -238,3 +239,42 @@ def test_mixed_heat_bern_bounds(butcher_tableau, basis_type, bounds_type):
                                 bounds_type=bounds_type, **kwargs) for i in range(3, 5)])
     conv = np.log2(diff[:-1] / diff[1:])
     assert (conv > (deg-0.1)).all()
+
+
+@pytest.mark.parametrize('basis_type', ('Bernstein', None))
+def test_to_coefficients(basis_type):
+    """to_coefficients maps increments of the stage values of the stepper to
+    increments of its stage unknowns."""
+    msh = UnitIntervalMesh(4)
+    V = FunctionSpace(msh, "CG", 1)
+    MC = MeshConstant(msh)
+    t, dt = MC.Constant(0.0), MC.Constant(0.25)
+    u = Function(V).assign(1.0)
+    v = TestFunction(V)
+    F = inner(Dt(u), v) * dx + inner(grad(u), grad(v)) * dx
+    stepper = TimeStepper(F, RadauIIA(3), t, dt, u, stage_type="value",
+                          basis_type=basis_type)
+    C = to_coefficients(stepper.vandermonde)
+
+    def set_stages(Z):
+        for zs, zi in zip(stepper.stages.subfunctions, Z):
+            zs.dat.data[:] = zi
+
+    def stage_values():
+        return np.array([Function(V).interpolate(U).dat.data_ro
+                         for U in stepper.stage_values()])
+
+    # Random values on the local degrees of freedom of each process.
+    nlocal = len(u.dat.data_ro)
+    rng = np.random.default_rng(0)
+    Z = rng.random((3, nlocal))
+    dZ = rng.random((3, nlocal))
+    set_stages(Z)
+    U0 = stage_values()
+    set_stages(Z + dZ)
+    dU = stage_values() - U0
+    if basis_type is None:
+        assert C is None
+        assert np.allclose(dU, dZ)
+    else:
+        assert np.allclose(C @ dU, dZ)
