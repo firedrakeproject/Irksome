@@ -3,6 +3,7 @@ import numpy as np
 from irksome import (Dt, TimeStepper, BackwardEuler, LobattoIIIA,
                      MeshConstant, RadauIIA)
 from irksome.stage_value import getFormStage
+from irksome.tableaux.ButcherTableaux import ButcherTableau
 from irksome.tools import IA
 import pytest
 
@@ -150,3 +151,16 @@ def test_explicit_first_stage_requires_AI_splitting():
     stages = TimeStepper(F, LobattoIIIA(2), t, dt, u, stage_type="value").stages
     with pytest.raises(ValueError):
         getFormStage(F, LobattoIIIA(2), t, dt, u, stages, splitting=IA)
+
+
+def test_explicit_stage_after_implicit_raises():
+    msh = UnitIntervalMesh(4)
+    V = FunctionSpace(msh, "CG", 1)
+    u = Function(V)
+    v = TestFunction(V)
+    F = inner(Dt(u), v) * dx + inner(grad(u), grad(v)) * dx
+    bt = LobattoIIIA(3)
+    perm = [1, 0, 2]
+    reordered = ButcherTableau(bt.A[np.ix_(perm, perm)], bt.b[perm], None, bt.c[perm], bt.order, None, None)
+    with pytest.raises(ValueError):
+        TimeStepper(F, reordered, Constant(0.0), Constant(0.1), u, stage_type="value")

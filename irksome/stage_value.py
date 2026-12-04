@@ -13,7 +13,7 @@ from .ufl.manipulation import (has_nonlinear_time_derivative,
                                remove_time_derivatives)
 
 from .tools import AI, extract_timedep_arguments, dot, reshape, replace
-from .constant import vecconst
+from .constant import STRUCTURAL_ZERO, vecconst
 from .base_time_stepper import StageCoupledTimeStepper
 from .backend import get_backend
 
@@ -92,7 +92,7 @@ def getFormStage(F, butch, t, dt, u0, stages, bcs=None, splitting=AI, vandermond
     w_np = to_value(u0, stages, vandermonde)
     num_solved = w_np.shape[0]
     num_explicit = num_stages - num_solved
-    if num_explicit > butch.num_explicit_first_stages:
+    if num_explicit > 0 and num_explicit > butch.num_explicit_first_stages:
         raise ValueError(f"The first {num_explicit} stages of this tableau are not all explicit")
     if num_explicit > 0 and splitting is not AI:
         raise ValueError("Leaving out explicit stages is only supported with the AI splitting")
@@ -192,15 +192,18 @@ class StageValueTimeStepper(StageCoupledTimeStepper):
             vandermonde = self.tabulate_poly(pts).T
         self.vandermonde = vandermonde
 
-        self.num_explicit_stages = 0
+        num_explicit_stages = 0
         if (vandermonde is None and splitting is AI
                 and not use_collocation_update
                 and butcher_tableau.is_stiffly_accurate
                 and not butcher_tableau.is_explicit):
-            self.num_explicit_stages = butcher_tableau.num_explicit_first_stages
+            num_explicit_stages = butcher_tableau.num_explicit_first_stages
+            explicit_rows = ~(numpy.abs(butcher_tableau.A) >= STRUCTURAL_ZERO).any(axis=1)
+            if explicit_rows[num_explicit_stages:].any():
+                raise ValueError("Explicit stages must come before the implicit ones; reorder the tableau")
         schemes = [kwargs.get("scheme_J"), kwargs.get("scheme_Jp")]
-        if self.num_explicit_stages and any(scheme is not None and scheme.num_explicit_first_stages != self.num_explicit_stages
-                                            for scheme in schemes):
+        if num_explicit_stages and any(scheme is not None and scheme.num_explicit_first_stages != num_explicit_stages
+                                       for scheme in schemes):
             raise ValueError("scheme_J and scheme_Jp must solve for the same stages as the tableau")
 
         super().__init__(F, t, dt, u0, butcher_tableau.num_stages, bcs=bcs,
@@ -208,7 +211,7 @@ class StageValueTimeStepper(StageCoupledTimeStepper):
                          appctx=appctx,
                          splitting=splitting, scheme_F=butcher_tableau, bounds=bounds,
                          sample_points=sample_points, backend=backend,
-                         num_solved_stages=butcher_tableau.num_stages - self.num_explicit_stages,
+                         num_solved_stages=butcher_tableau.num_stages - num_explicit_stages,
                          **kwargs)
         self.num_fields = len(self._backend.get_function_space(u0))
 
