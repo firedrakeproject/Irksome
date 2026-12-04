@@ -2,7 +2,7 @@ import pytest
 from irksome import Dt
 from irksome.ufl.manipulation import check_integrals, split_time_derivative_terms
 from ufl import (Coefficient, FunctionSpace, Mesh,
-                 TestFunction, as_tensor, dx, grad, indices, inner, sin, triangle, variable)
+                 TestFunction, as_tensor, diff, dx, grad, indices, inner, sin, triangle, variable)
 from finat.ufl import FiniteElement, MixedElement, VectorElement
 from ufl.algorithms.domain_analysis import group_form_integrals
 try:
@@ -172,3 +172,12 @@ def test_indexed_and_variable_time_terms_split(V):
     split = split_time_derivative_terms(F, timedep_coeffs=(u,))
     assert len(split.time.integrals()) == 2
     assert len(split.remainder.integrals()) == 1
+
+
+def test_variable_derivative_of_time_derivative_split(V):
+    u = Coefficient(V)
+    v = TestFunction(V)
+    q = variable(Dt(u[0]))
+    split = split_time_derivative_terms(inner(diff(q, q), v[0])*dx, timedep_coeffs=(u,))
+    assert split.remainder.empty()
+    assert not split.time.empty()

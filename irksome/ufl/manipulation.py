@@ -21,7 +21,7 @@ from ufl.classes import (
     Conj, Cross, Derivative, Division, Dot, Expr, FacetAvg,
     Form, FormSum, Indexed, IndexSum, Inner, Integral,
     ListTensor, MultiIndex, NegativeRestricted, Outer, PositiveRestricted,
-    Product, Sum, Variable, Zero,
+    Product, Sum, Variable, VariableDerivative, Zero,
 )
 
 from .deriv import TimeDerivative
@@ -244,6 +244,14 @@ class TimeDerivativePart(DAGTraverser):
         if time is None:
             return None, o
         return o._ufl_expr_reconstruct_(time, label), None if rest is None else o._ufl_expr_reconstruct_(rest, label)
+
+    @process.register(VariableDerivative)
+    def variable_derivative(self, o):
+        f, var = o.ufl_operands
+        time, rest = self(f)
+        if time is None:
+            return None, o
+        return o._ufl_expr_reconstruct_(time, var), None if rest is None else o._ufl_expr_reconstruct_(rest, var)
 
     @process.register(TimeDerivative)
     def time_derivative(self, o):
