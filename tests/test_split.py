@@ -1,7 +1,8 @@
+import numpy
 import pytest
 from firedrake import (Constant, DirichletBC, FiniteElement, Function,
                        FunctionSpace, MixedElement, MixedVectorSpaceBasis, SpatialCoordinate,
-                       TestFunction, TrialFunctions, UnitIntervalMesh,
+                       TestFunction, TestFunctions, TrialFunctions, UnitIntervalMesh,
                        UnitSquareMesh, VectorElement, VectorSpaceBasis, action,
                        as_vector, assemble, derivative, div, dot, dx,
                        errornorm, grad, inner, pi, sin, split)
@@ -201,6 +202,46 @@ def test_SplitNavierStokes(N, num_stages, Fimp, Fexp):
     error = NavierStokesSplitTest(N, num_stages, Fimp, Fexp)
     print(abs(error))
     assert abs(error) < 4e-7
+
+
+@pytest.mark.parametrize('aux', (False, True))
+@pytest.mark.parametrize('splitting', (AI, IA))
+def test_stage_values(splitting, aux):
+    """The stage values of the stage-derivative stepper are u0 + dt A1 w,
+    and dt A2^{-1} w for the auxiliary fields."""
+    msh = UnitIntervalMesh(4)
+    V = FunctionSpace(msh, "CG", 1)
+    W = V * V
+    MC = MeshConstant(msh)
+    t, dt = MC.Constant(0.0), MC.Constant(0.25)
+    z = Function(W)
+    z.subfunctions[0].assign(1.0)
+    z.subfunctions[1].assign(2.0)
+    a, b = split(z)
+    v, q = TestFunctions(W)
+    F = inner(Dt(a), v) * dx + inner(Dt(b), q) * dx + inner(a, v) * dx
+    bt = RadauIIA(2)
+    stepper = TimeStepper(F, bt, t, dt, z, stage_type="deriv",
+                          splitting=splitting,
+                          aux_indices=[1] if aux else None)
+
+    rng = numpy.random.default_rng(0)
+    for zs in stepper.stages.subfunctions:
+        zs.dat.data[:] = rng.random(zs.dat.data_ro.shape)
+    A1, A2 = splitting(numpy.asarray(bt.A, dtype=float))
+    A2inv = numpy.linalg.inv(A2)
+    # The stage unknowns are ordered by stage, then by field.
+    w = [zs.dat.data_ro for zs in stepper.stages.subfunctions]
+    s = bt.num_stages
+    for i, U in enumerate(stepper.stage_values()):
+        Ui = Function(W).interpolate(U)
+        for f in range(2):
+            if aux and f == 1:
+                expected = 0.25 * sum(A2inv[i, j] * w[2 * j + f] for j in range(s))
+            else:
+                expected = (z.subfunctions[f].dat.data_ro
+                            + 0.25 * sum(A1[i, j] * w[2 * j + f] for j in range(s)))
+            assert numpy.allclose(Ui.subfunctions[f].dat.data_ro, expected)
 
 
 if __name__ == "__main__":

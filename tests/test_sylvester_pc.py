@@ -1,12 +1,12 @@
+import numpy
 import pytest
 from firedrake import (
     Constant, DirichletBC, Function, FunctionSpace, RectangleMesh,
-    SpatialCoordinate, TestFunction, TestFunctions, UnitSquareMesh,
-    VectorFunctionSpace, as_vector, derivative, div, dot, dx, errornorm,
-    exp, grad, inner, norm, pi, sin, split
+    SpatialCoordinate, TestFunction, TestFunctions, TrialFunction,
+    UnitSquareMesh, VectorFunctionSpace, as_vector, derivative, div, dot,
+    dx, errornorm, exp, grad, inner, norm, pi, sin, split
 )
 from firedrake.petsc import PETSc
-from ufl.algorithms import expand_derivatives
 from irksome import (
     Dt, GaussLegendre, MeshConstant, RadauIIA, TimeStepper
 )
@@ -115,13 +115,18 @@ def channel(nu=1, convection=False, N=4):
     return problem
 
 
-@pytest.mark.parametrize("stage_type,splitting",
-                         [("deriv", AI), ("deriv", IA), ("value", AI)])
+@pytest.mark.parametrize("kwargs", [
+    dict(stage_type="deriv", splitting=AI),
+    dict(stage_type="deriv", splitting=IA),
+    dict(stage_type="value", splitting=AI),
+    dict(stage_type="value", splitting=AI, basis_type="Bernstein")],
+    ids=["deriv-AI", "deriv-IA", "value-AI", "value-Bernstein"])
 @pytest.mark.parametrize("tableau", [RadauIIA(1), RadauIIA(3), GaussLegendre(2)])
-def test_heat(stage_type, splitting, tableau):
+def test_heat(kwargs, tableau):
     """For a linear problem the preconditioner is a solver."""
+    if kwargs.get("basis_type") and tableau.num_stages == 1:
+        pytest.skip("A one-stage method has one basis")
     dts = [0.1] * 3
-    kwargs = dict(stage_type=stage_type, splitting=splitting)
     problem = heat()
     ulu, _, _ = run(problem, lu_params(), tableau, dts, **kwargs)
     u, its, _ = run(problem, sylvester_params(), tableau, dts, **kwargs)
@@ -168,8 +173,7 @@ def test_nonzero_blocks():
     v, q = TestFunctions(W)
     F = (inner(grad(u), grad(v)) * dx + inner(dot(grad(u), u), v) * dx
          - p * div(v) * dx - div(u) * q * dx)
-    J = expand_derivatives(derivative(F, up))
-    assert nonzero_blocks(J) == {(0, 0), (0, 1), (1, 0)}
+    assert nonzero_blocks(derivative(F, up)) == {(0, 0), (0, 1), (1, 0)}
 
 
 def test_algebraic_block_not_zero():
@@ -182,6 +186,117 @@ def test_algebraic_block_not_zero():
 
     with pytest.raises(PETSc.Error) as e:
         run(penalised, sylvester_params(), RadauIIA(2), [0.1])
+    assert isinstance(e.value.__cause__, NotImplementedError)
+
+
+def reaction_diffusion(grouped):
+    """A linear reaction-diffusion problem. With ``grouped`` the reaction
+    term is in the same integral as the time derivative."""
+    msh = UnitSquareMesh(8, 8)
+
+    def problem():
+        V = FunctionSpace(msh, "CG", 2)
+        MC = MeshConstant(msh)
+        t, dt = MC.Constant(0.0), MC.Constant(0.1)
+        x, y = SpatialCoordinate(msh)
+        u = Function(V).interpolate(sin(pi * x) * sin(pi * y))
+        v = TestFunction(V)
+        if grouped:
+            F = inner(Dt(u) + u, v) * dx
+        else:
+            F = inner(Dt(u), v) * dx + inner(u, v) * dx
+        F += inner(grad(u), grad(v)) * dx
+        return F, u, DirichletBC(V, 0, "on_boundary"), t, dt
+    return problem
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_reaction_in_time_derivative_term(grouped):
+    """M is the derivative with respect to Dt(u), also if a term has both
+    Dt(u) and u."""
+    dts = [0.1] * 2
+    problem = reaction_diffusion(grouped)
+    ulu, _, _ = run(problem, lu_params(), RadauIIA(3), dts)
+    u, its, _ = run(problem, sylvester_params(), RadauIIA(3), dts)
+    assert its == [1, 1]
+    assert errornorm(ulu, u) < 1e-9 * norm(ulu)
+
+
+def test_bilinear_form():
+    """The semi-discrete problem can be given as a bilinear form."""
+    msh = UnitSquareMesh(8, 8)
+    V = FunctionSpace(msh, "CG", 2)
+    x, y = SpatialCoordinate(msh)
+
+    def problem():
+        MC = MeshConstant(msh)
+        t, dt = MC.Constant(0.0), MC.Constant(0.1)
+        u0 = Function(V).interpolate(sin(pi * x) * sin(pi * y))
+        u, v = TrialFunction(V), TestFunction(V)
+        F = inner(Dt(u), v) * dx + inner(grad(u), grad(v)) * dx
+        return F, u0, DirichletBC(V, 0, "on_boundary"), t, dt
+
+    dts = [0.1] * 2
+    ulu, _, _ = run(problem, lu_params(), RadauIIA(3), dts)
+    u, its, _ = run(problem, sylvester_params(), RadauIIA(3), dts)
+    assert its == [1, 1]
+    assert errornorm(ulu, u) < 1e-9 * norm(ulu)
+
+
+def test_mixed_mass():
+    """A mass matrix with zero diagonal blocks can be invertible: then no
+    field is algebraic."""
+    msh = UnitSquareMesh(8, 8)
+
+    def problem():
+        V = FunctionSpace(msh, "CG", 1)
+        W = V * V
+        MC = MeshConstant(msh)
+        t, dt = MC.Constant(0.0), MC.Constant(0.1)
+        x, y = SpatialCoordinate(msh)
+        w = Function(W)
+        w.subfunctions[0].interpolate(sin(pi * x))
+        w.subfunctions[1].interpolate(sin(pi * y))
+        a, b = split(w)
+        v, q = TestFunctions(W)
+        F = (Dt(a) * q * dx + Dt(b) * v * dx + a * v * dx + b * q * dx
+             + inner(grad(a), grad(v)) * dx + inner(grad(b), grad(q)) * dx)
+        return F, w, [], t, dt
+
+    dts = [0.1] * 2
+    ulu, _, _ = run(problem, lu_params(), RadauIIA(2), dts)
+    u, its, stepper = run(problem, sylvester_params(), RadauIIA(2), dts)
+    assert get_pc(stepper).algebraic_fields == []
+    assert its == [1, 1]
+    assert errornorm(ulu, u) < 1e-9 * norm(ulu)
+
+
+@pytest.mark.parametrize("splitting", [AI, IA])
+@pytest.mark.parametrize("linearisation", ["mean", "last"])
+def test_linearisation_state(splitting, linearisation):
+    """The Jacobian is evaluated at the stage values of the stepper."""
+    params = sylvester_params(nonlinear=True,
+                              sylvester_linearisation=linearisation)
+    _, _, stepper = run(nonlinear_heat(), params, RadauIIA(2), [0.1],
+                        splitting=splitting)
+    pc = get_pc(stepper)
+    rng = numpy.random.default_rng(0)
+    for z in stepper.stages.subfunctions:
+        z.dat.data[:] = rng.random(z.dat.data_ro.shape)
+    pc.update(stepper.solver.snes.ksp.pc)
+
+    A1, _ = splitting(numpy.asarray(stepper.butcher_tableau.A, dtype=float))
+    dt = float(stepper.dt)
+    w = [z.dat.data_ro for z in stepper.stages.subfunctions]
+    U = [stepper.u0.dat.data_ro + dt * sum(A1[i, j] * w[j] for j in range(len(w)))
+         for i in range(len(w))]
+    expected = U[-1] if linearisation == "last" else sum(U) / len(U)
+    assert numpy.allclose(pc.state.dat.data_ro, expected, rtol=1e-12)
+
+
+def test_restrict_not_supported():
+    with pytest.raises(PETSc.Error) as e:
+        run(heat(), sylvester_params(), RadauIIA(2), [0.1], restrict=True)
     assert isinstance(e.value.__cause__, NotImplementedError)
 
 
@@ -199,7 +314,7 @@ def test_time_step_change():
     ulu, _, _ = run(problem, lu_params(), RadauIIA(2), dts)
     u, its, stepper = run(problem, sylvester_params(), RadauIIA(2), dts[:1])
     pc = get_pc(stepper)
-    beta, state = pc.beta, pc.M.petscmat.stateGet()
+    beta, state = pc.op.beta, pc.op.M1.stateGet()
     for dt_ in dts[1:]:
         stepper.dt.assign(dt_)
         stepper.advance()
@@ -207,8 +322,8 @@ def test_time_step_change():
         its.append(stepper.solver.snes.getLinearSolveIterations())
     assert its == [1, 1, 1]
     # beta changes with the time step, but M_1 and its solver do not
-    assert pc.beta != beta
-    assert pc.M.petscmat.stateGet() == state
+    assert pc.op.beta != beta
+    assert pc.op.M1.stateGet() == state
     assert errornorm(ulu, u) < 1e-8 * norm(ulu)
 
 

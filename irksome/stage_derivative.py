@@ -2,6 +2,7 @@ import numpy
 
 from petsc4py import PETSc
 from ufl import as_ufl, as_tensor, dx, inner
+from ufl.core.expr import Expr
 from .constant import vecconst
 from .tools import AI, dot, extract_timedep_arguments, fields_to_components, replace, reshape
 from .ufl.deriv import Dt, TimeDerivative, expand_time_derivatives
@@ -14,6 +15,45 @@ from .tableaux.ButcherTableaux import CollocationButcherTableau
 from FIAT import ufc_simplex
 from FIAT.barycentric_interpolation import LagrangePolynomialSet
 from .ufl.manipulation import split_time_derivative_terms
+
+
+def stage_values(u0: Expr, stages: Expr, dt: Expr, A1: numpy.ndarray,
+                 A2inv: numpy.ndarray, aux_components: list = ()) -> tuple[list, list]:
+    """Return the stage values and the stage derivatives as expressions of
+    the stage unknowns.
+
+    The Butcher matrix is factored as ``A = A1 A2``. If ``w_j`` are the stage
+    unknowns, the value of stage ``i`` is ``u0 + dt sum_j A1[i, j] w_j`` and
+    its time derivative is ``sum_j A2inv[i, j] w_j``. The value of an
+    auxiliary component is ``dt`` times its time derivative.
+
+    :arg u0: the solution at the start of the time step.
+    :arg stages: the stage unknowns, a function or a trial function on the
+        s-way product space.
+    :arg dt: the time step.
+    :arg A1: the first factor of the Butcher matrix.
+    :arg A2inv: the inverse of the second factor of the Butcher matrix.
+    :arg aux_components: the scalar components of the auxiliary fields.
+    :returns: a tuple ``(values, derivatives)`` of lists with one
+        expression per stage.
+    """
+    num_stages = len(A1)
+    w_np = reshape(stages, (num_stages, *u0.ufl_shape))
+    A1w = dot(A1, w_np)
+    A2invw = dot(A2inv, w_np)
+    values = []
+    derivatives = []
+    for i in range(num_stages):
+        usub = u0 + as_tensor(A1w[i]) * dt
+        dtusub = A2invw[i]
+        if aux_components:
+            # Apply TimeDerivative substitution to auxiliary fields
+            usub = reshape(usub, u0.ufl_shape)
+            usub[aux_components] = dtusub[aux_components] * dt
+            usub = as_tensor(usub)
+        values.append(usub)
+        derivatives.append(dtusub)
+    return values, derivatives
 
 
 def getForm(F, butch, t, dt, u0, stages, bcs=None, bc_type=None, splitting=AI, aux_indices=None, backend: str = "firedrake"):
@@ -80,26 +120,17 @@ def getForm(F, butch, t, dt, u0, stages, bcs=None, bc_type=None, splitting=AI, a
 
     # set up the pieces we need to work with to do our substitutions
     v_np = reshape(test, (num_stages, *v.ufl_shape))
-    w_np = reshape(stages, (num_stages, *u.ufl_shape))
-    A1w = dot(A1, w_np)
-    A2invw = dot(A2inv, w_np)
     dtu = TimeDerivative(u)
 
     aux_components = fields_to_components(V, aux_indices or [])
+    usubs, dtusubs = stage_values(u0, stages, dt, A1, A2inv, aux_components)
 
     repl = {}
     for i in range(num_stages):
-        usub = u0 + as_tensor(A1w[i]) * dt
-        dtusub = A2invw[i]
-        if aux_components:
-            # Apply TimeDerivative substitution to auxiliary fields
-            usub = reshape(usub, u0.ufl_shape)
-            usub[aux_components] = dtusub[aux_components] * dt
-
         repl[i] = {t: t + c[i] * dt,
                    v: v_np[i],
-                   u: usub,
-                   dtu: dtusub}
+                   u: usubs[i],
+                   dtu: dtusubs[i]}
 
     Fnew = sum(replace(F, repl[i]) for i in range(num_stages))
 
@@ -233,6 +264,23 @@ class StageDerivativeTimeStepper(StageCoupledTimeStepper):
                        stages, bcs, self.bc_type,
                        splitting=self.splitting,
                        aux_indices=self.aux_indices, backend=self._backend)
+
+    def stage_values(self) -> list:
+        """Return the stage values as expressions of the stage unknowns.
+
+        These are the expressions that replace the solution in the form of
+        the stage system.
+
+        :returns: a list with one expression per stage.
+        """
+        A1, A2 = self.splitting(self.butcher_tableau.A)
+        V = self._backend.get_function_space(self.u0)
+        values, _ = stage_values(
+            self.u0, self.stages, self.dt,
+            vecconst(A1, backend=self._backend),
+            vecconst(numpy.linalg.inv(A2), backend=self._backend),
+            fields_to_components(V, self.aux_indices or []))
+        return values
 
     def tabulate_poly(self, sample_points):
         if not isinstance(self.butcher_tableau, CollocationButcherTableau):

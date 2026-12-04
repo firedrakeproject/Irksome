@@ -1,8 +1,10 @@
+from collections.abc import Callable
 from contextlib import nullcontext
 
 import numpy
 from scipy.linalg import solve_sylvester
-from ufl import Form
+from ufl import Form, lhs, zero
+from ufl.core.expr import Expr
 from ufl.algorithms import expand_derivatives
 
 from firedrake import (
@@ -11,15 +13,14 @@ from firedrake import (
 )
 from firedrake.dmhooks import get_appctx
 from firedrake.formmanipulation import split_form
+from firedrake.functionspaceimpl import WithGeometry
 from firedrake.petsc import PETSc
 
+from .dirk_stepper import single_stage_form
+from .labeling import as_form
 from .stage_derivative import StageDerivativeTimeStepper
-from .stage_value import StageValueTimeStepper
-from .tools import fields_to_components
-from .ufl.deriv import expand_time_derivatives
-from .ufl.manipulation import (
-    remove_time_derivatives, split_time_derivative_terms
-)
+from .stage_value import StageValueTimeStepper, to_coefficients
+from .tools import extract_timedep_arguments, fields_to_components
 
 # This module preconditions the stage system of a fully implicit Runge-Kutta
 # method by the solution of a Sylvester equation. The method is described in
@@ -100,6 +101,33 @@ class _OrthonormalBasis:
         self.vectors.append(v)
         return coefficients, norm
 
+    def orthonormalize_and_extend(self, vecs: list, H: numpy.ndarray,
+                                  offset: int,
+                                  L: numpy.ndarray | None = None) -> None:
+        """Orthonormalize vectors against the basis, one at a time, and
+        append them.
+
+        The coefficients of ``vecs[j]`` in the basis, followed by the norm of
+        its orthogonal component, are stored in column ``offset + j`` of
+        ``H``.
+
+        :arg vecs: the vectors to append. They are not modified.
+        :arg H: the array that receives the coefficients.
+        :arg offset: the column of ``H`` that corresponds to ``vecs[0]``.
+        :arg L: if given, the entry ``(offset + j, offset + j)`` of ``L`` is
+            set to one for each ``j``. The extended Krylov method stores the
+            projection of M^{-1} K as H L^{-1}, and this records that the
+            appended vectors are images under the operator of the columns
+            that ``H`` describes.
+        """
+        for j, w in enumerate(vecs):
+            coefficients, norm = self.orthonormalize_and_append(w)
+            k = len(coefficients)
+            H[:k, offset + j] = coefficients
+            H[k, offset + j] = norm
+            if L is not None:
+                L[offset + j, offset + j] = 1
+
     def linear_combination(self, coefficients: numpy.ndarray,
                            result: PETSc.Vec) -> PETSc.Vec:
         """Compute a linear combination of the first basis vectors.
@@ -114,30 +142,30 @@ class _OrthonormalBasis:
         return result
 
 
-def _append_to_basis(basis: _OrthonormalBasis, vecs: list, offset: int,
-                     H: numpy.ndarray, L: numpy.ndarray | None = None) -> None:
-    """Orthonormalize vectors against a basis, one at a time, and append them.
+def _thin_svd(vecs: list) -> tuple:
+    """Compute the thin singular value decomposition of the matrix whose
+    columns are the given vectors.
 
-    The coefficients of ``vecs[j]`` in the basis, followed by the norm of its
-    orthogonal component, are stored in column ``offset + j`` of ``H``.
+    The decomposition is ``X = (Q U) diag(sv) Wt``, where the columns of Q
+    are an orthonormal basis of the range of X.
 
-    :arg basis: the basis, extended in place.
-    :arg vecs: the vectors to append. They are not modified.
-    :arg offset: the column of ``H`` that corresponds to ``vecs[0]``.
-    :arg H: the array that receives the coefficients.
-    :arg L: if given, the entry ``(offset + j, offset + j)`` of ``L`` is
-        set to one for each ``j``. The extended Krylov method stores the
-        projection of M^{-1} K as H L^{-1}, and this records that the
-        appended vectors are images under the operator of the columns
-        described by ``H``.
+    :arg vecs: the columns of X.
+    :returns: the tuple ``(Q, U, sv, Wt)``: Q is an :class:`_OrthonormalBasis`,
+        and ``U``, ``sv`` and ``Wt`` are arrays. The singular values ``sv``
+        are in decreasing order.
     """
-    for j, w in enumerate(vecs):
-        coefficients, norm = basis.orthonormalize_and_append(w)
-        k = len(coefficients)
-        H[:k, offset + j] = coefficients
-        H[k, offset + j] = norm
-        if L is not None:
-            L[offset + j, offset + j] = 1
+    p = len(vecs)
+    basis = _OrthonormalBasis()
+    G = numpy.zeros((p, p))
+    basis.orthonormalize_and_extend(vecs, G, 0)
+    U, sv, Wt = numpy.linalg.svd(G)
+    return basis, U, sv, Wt
+
+
+def _numerical_rank(sv: numpy.ndarray, tol: float) -> int:
+    """Return the number of singular values larger than ``tol`` times the
+    largest one."""
+    return int(numpy.count_nonzero(sv > tol * sv[0])) if sv[0] > 0 else 0
 
 
 class SylvesterOperator:
@@ -166,8 +194,8 @@ class SylvesterOperator:
     :arg Kctx: the Firedrake application context of the solves with K.
     :arg Mctx: the Firedrake application context of the solves with M1.
     :arg algebraic_dofs: the local indices of the degrees of freedom of the
-        algebraic fields, i.e. the fields whose diagonal block of the mass
-        matrix is zero, or ``None`` if there are no algebraic fields.
+        algebraic fields, i.e. the fields whose rows and columns of the mass
+        matrix are zero, or ``None`` if there are no algebraic fields.
     """
 
     def __init__(self, K: PETSc.Mat, M1: PETSc.Mat, S: numpy.ndarray,
@@ -185,6 +213,7 @@ class SylvesterOperator:
         self._Mx = [K.createVecLeft() for _ in range(s)]
         self._tmp = K.createVecRight()
         self.algebraic_dofs = algebraic_dofs
+        self.beta = None
         self.D = self.Dinv = None
         if algebraic_dofs is not None:
             self.D = K.createVecRight()
@@ -196,6 +225,7 @@ class SylvesterOperator:
 
         :arg beta: the new value of beta.
         """
+        self.beta = beta
         for d, value in ((self.D, beta), (self.Dinv, 1 / beta)):
             d.set(1.0)
             with d as arr:
@@ -280,17 +310,92 @@ def _matdense_to_vecs(X: PETSc.Mat, vecs: list | None = None) -> list:
 def nonzero_blocks(form: Form) -> set[tuple[int, int]]:
     """Return the indices of the blocks of a bilinear form that are not zero.
 
-    :arg form: a bilinear form on a function space that can be mixed. The
-        derivatives in the form must already be applied, for example with
-        :func:`ufl.algorithms.expand_derivatives`. :func:`split_form`
-        restricts the arguments to each block before it applies the
-        derivatives, and UFL does not always simplify the result to zero.
+    The derivatives in the form are applied before the form is split into
+    blocks. :func:`split_form` restricts the arguments to each block before
+    it applies the derivatives. UFL then does not always simplify a zero
+    block to zero, even if the derivatives of the block are applied
+    afterwards. The given form is not changed.
+
+    :arg form: a bilinear form on a function space that can be mixed.
     :returns: the pairs ``(i, j)`` of test and trial field indices for which
         the block of the form is not empty. The index of a function space
         with one field is 0.
     """
-    return {(i or 0, j or 0) for (i, j), f in split_form(form)
+    return {(i or 0, j or 0) for (i, j), f in split_form(expand_derivatives(form))
             if not f.empty()}
+
+
+def algebraic_fields(V: WithGeometry, Mform: Form) -> list:
+    """Return the fields of V that have no time derivative.
+
+    These are the fields whose column of blocks of M is zero. The rows of M
+    of these fields must also be zero, so that the stage system is a
+    differential-algebraic equation in which the algebraic unknowns can be
+    transformed.
+
+    :arg V: the function space of the problem.
+    :arg Mform: the mass form.
+    :returns: the list of the indices of the algebraic fields.
+    :raises NotImplementedError: if a row of M of an algebraic field is not
+        zero.
+    """
+    blocks = nonzero_blocks(Mform)
+    fields = range(len(V))
+    alg = [j for j in fields if all((i, j) not in blocks for i in fields)]
+    if any((j, i) in blocks for j in alg for i in fields):
+        raise NotImplementedError(
+            "IRKSylvesterPC needs the rows of the mass matrix of the fields"
+            " without a time derivative to be zero")
+    return alg
+
+
+def algebraic_coupling(V: WithGeometry, Jform: Form, alg: list) -> Form:
+    """Return the blocks of J that couple to the algebraic fields.
+
+    The form is built by restricting the test function and the trial
+    function to the algebraic fields, so that UFL drops the other terms.
+
+    :arg V: the function space of the problem.
+    :arg Jform: the Jacobian form.
+    :arg alg: the indices of the algebraic fields.
+    :returns: the form of the blocks ``(i, j)`` of J where ``i`` or ``j`` is
+        an algebraic field.
+    :raises NotImplementedError: if the algebraic-algebraic block of J is
+        not zero.
+    """
+    if any(i in alg and j in alg for i, j in nonzero_blocks(Jform)):
+        raise NotImplementedError(
+            "IRKSylvesterPC needs the algebraic-algebraic block of"
+            " the Jacobian to be zero")
+    ncomp = sum(Vi.value_size for Vi in V)
+
+    def restrict(w: Expr, fields: list) -> Expr:
+        keep = fields_to_components(V, fields)
+        return as_vector([w[k] if k in keep else 0 for k in range(ncomp)])
+
+    test, trial = Jform.arguments()
+    diff = [i for i in range(len(V)) if i not in alg]
+    return (replace(Jform, {test: restrict(test, alg)})
+            + replace(Jform, {test: restrict(test, diff),
+                              trial: restrict(trial, alg)}))
+
+
+def _stage_matmul(B: numpy.ndarray, x: PETSc.Vec,
+                  dofs: numpy.ndarray | None = None) -> None:
+    """Compute x <- (B x I) x, on the given local degrees of freedom of each
+    stage only.
+
+    :arg B: an s x s array.
+    :arg x: the stage vector, overwritten.
+    :arg dofs: the local indices of the degrees of freedom of one stage, or
+        ``None`` for all of them.
+    """
+    with x as arr:
+        a = arr.reshape(B.shape[0], -1)
+        if dofs is None:
+            a[:] = B @ a
+        else:
+            a[:, dofs] = B @ a[:, dofs]
 
 
 class _InnerSolver:
@@ -386,31 +491,14 @@ class SylvesterEKSP:
     rank_tol = 1e3 * numpy.finfo(float).eps
 
     def __init__(self):
+        # Options, which can be set before setUp.
         self.fuse = False
         self.adaptive_tol = True
         # The number of columns of the blocks in the last solve, i.e. the
         # numerical rank of M^{-1} B.
         self.block_size = None
-        self.op = None
         self.K_solver = None
         self.M_solver = None
-        # The orthonormal basis Q of the extended Krylov subspace, and the
-        # projected quantities of the current solve: Q^T M^{-1} K Q = H L^{-1},
-        # c = Q^T M^{-1} B, and the solution Y of the projected equation.
-        self.basis = None
-        self.H = None
-        self.L = None
-        self.c = None
-        self.Y = None
-        # The stage blocks of M^{-1} B.
-        self._MinvB = None
-        self._work = None
-        self._work_left = None
-        # Images under M^{-1} K or K^{-1} M of the last block of the basis,
-        # when the solves are applied one vector at a time.
-        self._images = None
-        self._dense = {}
-        self._rnorm_abs = None
 
     def setFromOptions(self, ksp: PETSc.KSP) -> None:
         opts = PETSc.Options(ksp.getOptionsPrefix() or "")
@@ -426,10 +514,14 @@ class SylvesterEKSP:
         self.K_solver.setUp()
         self.M_solver.setUp()
         s = op.S.shape[0]
+        # The stage blocks of M^{-1} B, work vectors, and the images under
+        # M^{-1} K or K^{-1} M of the last block of the basis when the
+        # solves are applied one vector at a time.
         self._MinvB = [op.K.createVecRight() for _ in range(s)]
         self._work = [op.K.createVecRight() for _ in range(s)]
         self._images = [op.K.createVecRight() for _ in range(s)]
         self._work_left = op.K.createVecLeft()
+        # Dense work matrices of the fused solves, by number of columns.
         self._dense = {}
         if ksp.getConvergenceTest() is None:
             ksp.setConvergenceTest(self._converged)
@@ -556,14 +648,12 @@ class SylvesterEKSP:
         :returns: the block size nb, the numerical rank of M^{-1} B.
         """
         p = len(self._MinvB)
-        # M^{-1} B = Q_B G by Gram-Schmidt, and G = U Sigma W^T.
-        rhs_basis = _OrthonormalBasis()
-        G = numpy.zeros((p + 1, p))
-        _append_to_basis(rhs_basis, self._MinvB, 0, G)
-        U, sv, Wt = numpy.linalg.svd(G[:p])
-        nb = int(numpy.count_nonzero(sv > self.rank_tol * sv[0])) if sv[0] > 0 else 0
+        rhs_basis, U, sv, Wt = _thin_svd(self._MinvB)
+        nb = _numerical_rank(sv, self.rank_tol)
         if nb == 0:
             return 0
+        # The orthonormal basis Q of the extended Krylov subspace, and the
+        # projected quantities: Q^T M^{-1} K Q = H L^{-1} and c = Q^T M^{-1} B.
         m = max_it + 1
         self.H = numpy.zeros((nb * (2 * m + 1), nb * 2 * m))
         self.L = numpy.zeros((nb * (2 * m + 1), nb * 2 * m))
@@ -579,13 +669,13 @@ class SylvesterEKSP:
         """Append K^{-1} M times the last block of the basis to the basis."""
         images = self._apply_to_vecs(self._apply_Kinv_M, self._block_Kinv_M,
                                      self.basis[-nb:])
-        _append_to_basis(self.basis, images, offset, self.L, self.H)
+        self.basis.orthonormalize_and_extend(images, self.L, offset, L=self.H)
 
     def _extend_with_Minv_K(self, nb: int, offset: int) -> None:
         """Append M^{-1} K times the last block of the basis to the basis."""
         images = self._apply_to_vecs(self._apply_Minv_K, self._block_Minv_K,
                                      self.basis[-nb:])
-        _append_to_basis(self.basis, images, offset, self.H, self.L)
+        self.basis.orthonormalize_and_extend(images, self.H, offset, L=self.L)
 
     def _solve_projected(self, nb: int, nvec: int) -> numpy.ndarray:
         """Solve the projected equation T Y + Y S^T = c on the first basis
@@ -683,6 +773,84 @@ class SylvesterEKSP:
                 inner.destroy()
 
 
+class _StageResidualTest:
+    """A convergence test of the Sylvester solve on the residual of the stage
+    system.
+
+    The test keeps the iterate with the smallest residual, and stops when the
+    residual has not decreased for ``stagnation_its`` iterations.
+
+    :arg to_stage_unknowns: the function that converts, in place, a
+        solution of the Sylvester equation to a correction of the stage
+        unknowns.
+    :arg x: a stage vector, used as a template for the work vectors.
+    :arg stagnation_its: the number of iterations without a decrease of the
+        residual after which the solve stops.
+    """
+
+    def __init__(self, to_stage_unknowns: Callable[[PETSc.Vec], None],
+                 x: PETSc.Vec, stagnation_its: int):
+        self.to_stage_unknowns = to_stage_unknowns
+        self.stagnation_its = stagnation_its
+        self._iterate = x.duplicate()
+        self._correction = x.duplicate()
+        self._residual = x.duplicate()
+        self.best = x.duplicate()
+        self.jacobian = None
+        self.rhs = None
+        self.rhs_norm = 1.0
+        self.best_rnorm = numpy.inf
+        self.best_its = 0
+
+    def reset(self, jacobian: PETSc.Mat, rhs: PETSc.Vec) -> None:
+        """Start the test for a new stage system.
+
+        :arg jacobian: the matrix of the stage system.
+        :arg rhs: the right-hand side of the stage system.
+        """
+        self.jacobian = jacobian
+        self.rhs = rhs
+        self.rhs_norm = rhs.norm() or 1.0
+        self.best_rnorm = numpy.inf
+        self.best_its = 0
+
+    def residual(self, x: PETSc.Vec) -> tuple[float, float]:
+        """Return the relative and the absolute residual of the stage system
+        for a solution of the Sylvester equation.
+
+        :arg x: the solution of the Sylvester equation. It is not modified.
+        """
+        dz, r = self._correction, self._residual
+        x.copy(dz)
+        self.to_stage_unknowns(dz)
+        self.jacobian.mult(dz, r)
+        r.aypx(-1.0, self.rhs)
+        rabs = r.norm()
+        return rabs / self.rhs_norm, rabs
+
+    def __call__(self, ksp: PETSc.KSP, its: int,
+                 rnorm: float) -> PETSc.KSP.ConvergedReason:
+        x = ksp.buildSolution(self._iterate)
+        rel, rabs = self.residual(x)
+        if rel < self.best_rnorm:
+            self.best_rnorm, self.best_its = rel, its
+            x.copy(self.best)
+        if rabs < ksp.atol:
+            return PETSc.KSP.ConvergedReason.CONVERGED_ATOL
+        if rel < ksp.rtol:
+            return PETSc.KSP.ConvergedReason.CONVERGED_RTOL
+        if its - self.best_its >= self.stagnation_its:
+            # No progress: the residual is at its attainable level.
+            return PETSc.KSP.ConvergedReason.CONVERGED_ITS
+        return PETSc.KSP.ConvergedReason.CONVERGED_ITERATING
+
+    def copy_best(self, ksp: PETSc.KSP, y: PETSc.Vec) -> None:
+        """Copy the iterate with the smallest residual into ``y`` if it is
+        not the last iterate."""
+        if 0 < self.best_its < ksp.its:
+            self.best.copy(y)
+
+
 class IRKSylvesterPC(PCBase):
     """A preconditioner for the stage system of a fully implicit Runge-Kutta
     method that solves a Sylvester equation.
@@ -693,12 +861,13 @@ class IRKSylvesterPC(PCBase):
     matrix K and with the mass matrix M. For a linear problem with constant
     coefficients the preconditioner is a solver. Fields without a time
     derivative (differential-algebraic equations) are supported if their
-    diagonal block of the Jacobian is zero.
+    rows and columns of M and their diagonal block of the Jacobian are zero.
 
     It works with the stage-derivative and stage-value time steppers, and
-    takes the time step from the stepper at each update. The method and its
-    options (prefix ``sylvester_``) are described in the manual page
-    :doc:`/sylvester`.
+    takes the time step from the stepper at each update. M and the Jacobian
+    are computed from the form ``Jp``, ``J`` or ``F`` of the stepper, in this
+    order of preference. The method and its options (prefix ``sylvester_``)
+    are described in the manual page :doc:`/sylvester`.
     """
 
     _prefix = "sylvester_"
@@ -710,53 +879,6 @@ class IRKSylvesterPC(PCBase):
     # for this many iterations.
     stagnation_its = 3
 
-    def __init__(self):
-        super().__init__()
-        self.stepper = None
-        self.num_stages = None
-        self.linearisation = None
-        self.residual = None
-        self.state = None
-        self.sigma = None
-        self.dt = None
-        self.S = None
-        self.A1inv = None
-        self.algebraic_fields = []
-        self.constraint_scale = None
-        self.beta = 0.0
-        self.C = None
-        self.Kctx = None
-        self.Mctx = None
-        self.K = None
-        self.M = None
-        self._assemble_K = None
-        self._assemble_M = None
-        self.op = None
-        self.ksp = None
-        # The numerical rank of the last right-hand side.
-        self.rank = None
-        # True if M does not change, so that it is assembled only once.
-        self._M_constant = False
-        self._normM = None
-        self._algebraic_dofs = None
-        self._stage_vecs = None
-        # Work vectors of the apply: the right-hand side of the Sylvester
-        # equation, a candidate solution, the residual of the stage system,
-        # an iterate of the Sylvester solve, and the iterate with the
-        # smallest residual.
-        self._sylvester_rhs = None
-        self._candidate = None
-        self._residual = None
-        self._iterate = None
-        self._best = None
-        # The stage system of the current apply: the Jacobian, the
-        # right-hand side and its norm.
-        self._stage_jacobian = None
-        self._outer_rhs = None
-        self._outer_rhs_norm = None
-        self._best_rnorm = None
-        self._best_its = None
-
     def initialize(self, pc: PETSc.PC) -> None:
         _, P = pc.getOperators()
         octx = get_appctx(pc.getDM())
@@ -766,140 +888,139 @@ class IRKSylvesterPC(PCBase):
             raise TypeError("IRKSylvesterPC needs a stage-derivative or"
                             " stage-value time stepper")
         self.stepper = stepper
-        self.num_stages = stepper.butcher_tableau.num_stages
-        prefix = (pc.getOptionsPrefix() or "") + self._prefix
-        self._read_options(PETSc.Options(prefix), prefix)
-
+        num_stages = stepper.butcher_tableau.num_stages
         u0 = stepper.u0
         V = u0.function_space()
-        bcs = stepper.orig_bcs
-        Mform, Jform = self._mass_and_jacobian_forms()
-        if self.linearisation == "start":
-            self.state = u0
-        else:
-            self.state = Function(V)
-            self._update_state()
-            Jform = replace(Jform, {u0: self.state})
-        self.sigma = Constant(0.0)
-        Kform = Jform + self.sigma * Mform
+        if P.getSize()[0] != num_stages * V.dim():
+            raise NotImplementedError(
+                "IRKSylvesterPC does not support restrict=True")
 
-        self.algebraic_fields = self._find_algebraic_fields(V, Mform)
-        if self.algebraic_fields:
-            self._normM = assemble(Mform, bcs=bcs, mat_type="aij").petscmat.norm(
-                PETSc.NormType.FROBENIUS)
-            # This is M_1; M_beta = D M_1 D is applied by scaling.
-            Mform = Mform + self._algebraic_coupling(V, Jform)
-
-        self._create_matrices(pc, octx, prefix, Kform, Mform, bcs)
-        if self.algebraic_fields:
-            rstart = self.K.petscmat.getOwnershipRange()[0]
-            _, field_ises, _ = V.dm.createFieldDecomposition()
-            self._algebraic_dofs = numpy.concatenate(
-                [field_ises[i].getIndices() - rstart
-                 for i in self.algebraic_fields])
-
-        self._assemble_M(tensor=self.M)
-        self._set_time_step()
-        self._assemble_K(tensor=self.K)
-        self.op = SylvesterOperator(
-            self.K.petscmat, self.M.petscmat, self.S, dm=V.dm, Kctx=self.Kctx,
-            Mctx=self.Mctx, algebraic_dofs=self._algebraic_dofs)
-        if self.algebraic_fields:
-            self.op.set_beta(self.beta)
-        self.ksp = self._create_ksp(pc, P, prefix)
-        self._stage_vecs = [self.K.petscmat.createVecRight()
-                            for _ in range(self.num_stages)]
-
-    def _read_options(self, opts: PETSc.Options, prefix: str) -> None:
+        prefix = (pc.getOptionsPrefix() or "") + self._prefix
+        opts = PETSc.Options(prefix)
         self.linearisation = opts.getString("linearisation", "mean")
         if self.linearisation not in ("start", "last", "mean"):
             raise ValueError(f"-{prefix}linearisation must be start, last"
                              " or mean")
-        self.residual = opts.getString("residual", "outer")
-        if self.residual not in ("outer", "sylvester"):
+        residual = opts.getString("residual", "outer")
+        if residual not in ("outer", "sylvester"):
             raise ValueError(f"-{prefix}residual must be outer or sylvester")
-        self.constraint_scale = opts.getReal("constraint_scale", 1e-2)
+        constraint_scale = opts.getReal("constraint_scale", 1e-2)
 
-    def _mass_and_jacobian_forms(self) -> tuple[Form, Form]:
+        # The Jacobian is evaluated at a combination of the stage values,
+        # and the coefficients at the same combination of the stage times.
+        if self.linearisation == "start":
+            self.state, self._state_expr = u0, None
+            time = stepper.t
+        else:
+            if self.linearisation == "last":
+                weights = numpy.eye(num_stages)[-1]
+            else:
+                weights = numpy.full(num_stages, 1 / num_stages)
+            self.state = Function(V)
+            self._state_expr = sum(float(w) * U for w, U in
+                                   zip(weights, stepper.stage_values()) if w)
+            self.state.interpolate(self._state_expr)
+            c = numpy.asarray(stepper.butcher_tableau.c, dtype=float)
+            time = stepper.t + float(weights @ c) * stepper.dt
+
+        Mform, Jform = self._mass_and_jacobian_forms(time)
+        self.sigma = Constant(0.0)
+        Kform = Jform + self.sigma * Mform
+        bcs = stepper.orig_bcs
+        self.algebraic_fields = algebraic_fields(V, Mform)
+        if self.algebraic_fields:
+            normM = assemble(Mform, bcs=bcs, mat_type="aij").petscmat.norm(
+                PETSc.NormType.FROBENIUS)
+            # beta = constraint_scale ||M||_F / ||K||_F, and K changes with
+            # sigma.
+            self._beta_scale = constraint_scale * normM
+            # This is M_1; M_beta = D M_1 D is applied by scaling.
+            Mform = Mform + algebraic_coupling(V, Jform, self.algebraic_fields)
+        # M does not change if it has no coefficients and no constants.
+        Mexpanded = expand_derivatives(Mform)
+        self._M_constant = not Mexpanded.coefficients() and not Mexpanded.constants()
+
+        appctx = dict(octx.appctx, sylvester_shift=self.sigma,
+                      sylvester_state=self.state)
+        Kctx, K, self._assemble_K = self._assembled_operator(
+            pc, Kform, bcs, octx, prefix + "K_", appctx)
+        Mctx, M, self._assemble_M = self._assembled_operator(
+            pc, Mform, bcs, octx, prefix + "M_", appctx)
+        algebraic_dofs = None
+        if self.algebraic_fields:
+            rstart = K.getOwnershipRange()[0]
+            algebraic_dofs = numpy.concatenate(
+                [V.field_ises[i].getIndices() - rstart
+                 for i in self.algebraic_fields])
+        self.op = SylvesterOperator(
+            K, M, numpy.zeros((num_stages, num_stages)), dm=V.dm, Kctx=Kctx,
+            Mctx=Mctx, algebraic_dofs=algebraic_dofs)
+
+        self._assemble_M()
+        self.dt = None
+        self._set_time_step()
+        self._assemble_K()
+        if isinstance(stepper, StageValueTimeStepper):
+            self._to_coefficients = to_coefficients(stepper.vandermonde)
+        else:
+            self._to_coefficients = None
+        self._outer_test = None
+        if residual == "outer":
+            self._outer_test = _StageResidualTest(
+                self._to_stage_unknowns, P.createVecLeft(), self.stagnation_its)
+        self.ksp = self._create_ksp(pc, P, prefix, self._outer_test)
+        self._sylvester_rhs = P.createVecLeft()
+        # The numerical rank of the last right-hand side.
+        self.rank = None
+
+    def _mass_and_jacobian_forms(self, time: Expr) -> tuple[Form, Form]:
         """Return the mass and Jacobian forms of the stepper's problem.
 
-        M is the Jacobian, with respect to u0, of the time-derivative part of
-        the stepper's form, and J is the Jacobian of the rest of it. The
-        derivatives are applied, so that :func:`nonzero_blocks` finds the
-        zero blocks and the coefficients of the forms are only those that
-        the Jacobians depend on.
+        The semi-discrete form is evaluated at the given time, at the state
+        of the linearisation and at a zero rate. M is its derivative with
+        respect to the rate, and J its derivative with respect to the state.
 
+        :arg time: the time at which the coefficients are evaluated.
         :returns: the tuple ``(Mform, Jform)``.
         """
         stepper = self.stepper
-        u0 = stepper.u0
-        split = split_time_derivative_terms(stepper.F, stepper.t,
-                                            timedep_coeffs=(u0,))
-        Mform = derivative(remove_time_derivatives(split.time), u0)
-        # Time derivatives of given functions of t, e.g. of a forcing term.
-        remainder = expand_time_derivatives(split.remainder, t=stepper.t,
-                                            timedep_coeffs=(u0,))
-        Jform = derivative(remainder, u0)
-        return expand_derivatives(Mform), expand_derivatives(Jform)
+        F = as_form(stepper.Jp or stepper.J or stepper.F)
+        _, u = extract_timedep_arguments(F, stepper.u0)
+        if u is not stepper.u0:
+            # A bilinear form: u is the trial function.
+            z = zero(*u.ufl_shape)
+            Mform = lhs(single_stage_form(F, stepper.t, u, time, z, u))
+            Jform = lhs(single_stage_form(F, stepper.t, u, time, u, z))
+        else:
+            # The zero rate is a Function, so that M can be computed as a
+            # derivative with respect to it.
+            rate = Function(u.function_space())
+            G = single_stage_form(F, stepper.t, u, time, self.state, rate)
+            Mform = derivative(G, rate)
+            Jform = derivative(G, self.state)
+        return Mform, Jform
 
-    @staticmethod
-    def _find_algebraic_fields(V, Mform: Form) -> list:
-        """Return the fields of V that have no time derivative, i.e. the
-        fields whose diagonal block of M is zero."""
-        blocks = nonzero_blocks(Mform)
-        return [i for i in range(len(V)) if (i, i) not in blocks]
+    def _assembled_operator(self, pc: PETSc.PC, form: Form, bcs: list,
+                            octx, prefix: str, appctx: dict) -> tuple:
+        """Create the matrix of a bilinear form.
 
-    def _algebraic_coupling(self, V, Jform: Form) -> Form:
-        """Return the blocks of J that couple to the algebraic fields.
-
-        The form is built by restricting the test function and the trial
-        function to the algebraic fields, so that UFL drops the other terms.
+        :returns: a tuple ``(ctx, mat, assemble)``. ``ctx`` is the Firedrake
+            application context of the solves with the matrix, ``mat`` the
+            PETSc matrix and ``assemble`` the function that assembles the
+            form into the matrix.
         """
-        alg = self.algebraic_fields
-        if any(i in alg and j in alg for i, j in nonzero_blocks(Jform)):
-            raise NotImplementedError(
-                "IRKSylvesterPC needs the algebraic-algebraic block of"
-                " the Jacobian to be zero")
-        ncomp = sum(Vi.value_size for Vi in V)
+        mat_type = PETSc.Options(prefix).getString("mat_type", "aij")
+        ctx = self.new_snes_ctx(pc, form, bcs, mat_type, fcp=octx.fcp,
+                                options_prefix=prefix, appctx=appctx)
+        tensor = ctx._assembler_jac.allocate()
 
-        def restrict(w, fields):
-            keep = fields_to_components(V, fields)
-            return as_vector([w[k] if k in keep else 0
-                              for k in range(ncomp)])
+        def assemble_form() -> None:
+            ctx._assembler_jac.assemble(tensor=tensor)
 
-        test, trial = Jform.arguments()
-        diff = [i for i in range(len(V)) if i not in alg]
-        coupling = (replace(Jform, {test: restrict(test, alg)})
-                    + replace(Jform, {test: restrict(test, diff),
-                                      trial: restrict(trial, alg)}))
-        # The restricted arguments can occur under derivatives, e.g.
-        # grad([0, 0, q]). Applying the derivatives removes the zero
-        # components, so that the coefficients of the form are only those
-        # that the coupling blocks depend on.
-        return expand_derivatives(coupling)
+        return ctx, tensor.petscmat, assemble_form
 
-    def _create_matrices(self, pc, octx, prefix, Kform, Mform, bcs) -> None:
-        opts = PETSc.Options(prefix)
-        appctx = dict(octx.appctx,
-                      sylvester_shift=self.sigma,
-                      sylvester_state=self.state)
-        Kmat_type = opts.getString("K_mat_type", "aij")
-        Mmat_type = opts.getString("M_mat_type", "aij")
-        self.Kctx = self.new_snes_ctx(pc, Kform, bcs, Kmat_type, fcp=octx.fcp,
-                                      options_prefix=prefix + "K_",
-                                      appctx=appctx)
-        self.Mctx = self.new_snes_ctx(pc, Mform, bcs, Mmat_type, fcp=octx.fcp,
-                                      options_prefix=prefix + "M_",
-                                      appctx=appctx)
-        self.K = self.Kctx._assembler_jac.allocate()
-        self._assemble_K = self.Kctx._assembler_jac.assemble
-        self.M = self.Mctx._assembler_jac.allocate()
-        self._assemble_M = self.Mctx._assembler_jac.assemble
-        # The derivatives in Mform are applied (see _mass_and_jacobian_forms).
-        # M does not change if Mform has no coefficients and no constants.
-        self._M_constant = not Mform.coefficients() and not Mform.constants()
-
-    def _create_ksp(self, pc, P, prefix) -> PETSc.KSP:
+    def _create_ksp(self, pc: PETSc.PC, P: PETSc.Mat, prefix: str,
+                    outer_test: _StageResidualTest | None) -> PETSc.KSP:
         opmat = PETSc.Mat().createPython(P.getSizes(), self.op, comm=pc.comm)
         opmat.setUp()
         ksp = PETSc.KSP().create(comm=pc.comm)
@@ -911,46 +1032,12 @@ class IRKSylvesterPC(PCBase):
         ksp.setTolerances(rtol=1e-8, max_it=100)
         ksp.incrementTabLevel(1, parent=pc)
         ksp.setFromOptions()
-        if self.residual == "outer":
-            ksp.setConvergenceTest(self._converged_outer)
+        if outer_test is not None:
+            ksp.setConvergenceTest(outer_test)
         return ksp
 
-    def _stage_weights(self) -> tuple[float, numpy.ndarray]:
-        """Return the weights of the linearisation state.
-
-        :returns: a tuple ``(w0, w)`` such that the state at which the
-            Jacobian is evaluated is w0 u0 + sum_j w[j] Z_j, where Z_j are
-            the stage unknowns.
-        """
-        stepper = self.stepper
-        s = self.num_stages
-        # The stage values are U = W0 u0 + W Z.
-        if isinstance(stepper, StageDerivativeTimeStepper):
-            W0 = numpy.ones(s)
-            W = float(stepper.dt) * numpy.asarray(stepper.butcher_tableau.A,
-                                                  dtype=float)
-        elif stepper.vandermonde is None:
-            W0, W = numpy.zeros(s), numpy.eye(s)
-        else:
-            vdm = numpy.asarray(stepper.vandermonde, dtype=float)
-            W0, W = vdm[1:, 0], vdm[1:, 1:]
-        c = numpy.eye(s)[-1] if self.linearisation == "last" else numpy.full(s, 1 / s)
-        return float(c @ W0), c @ W
-
-    def _update_state(self) -> None:
-        """Compute the state at which the Jacobian is evaluated."""
-        w0, w = self._stage_weights()
-        u0 = self.stepper.u0
-        Z = self.stepper.stages.subfunctions
-        nf = len(u0.function_space())
-        for i, si in enumerate(self.state.subfunctions):
-            data = w0 * u0.subfunctions[i].dat.data_ro
-            for j, wj in enumerate(w):
-                data = data + wj * Z[nf * j + i].dat.data_ro
-            si.dat.data[:] = data
-
     def _set_time_step(self) -> None:
-        """Compute S, sigma, beta and the stage transformations for the
+        """Compute S, sigma, beta and the stage transformation for the
         current time step, if it has changed."""
         stepper = self.stepper
         dt = float(stepper.dt)
@@ -962,120 +1049,76 @@ class IRKSylvesterPC(PCBase):
         Ainv = numpy.linalg.inv(dt * A)
         sigma = numpy.min(numpy.linalg.eigvals(Ainv).real)
         self.sigma.assign(sigma)
-        self.S = Ainv - sigma * numpy.eye(self.num_stages)
+        self.op.S = Ainv - sigma * numpy.eye(len(A))
         # The stage system is premultiplied by (dt A1)^{-1} x I.
         self.A1inv = numpy.linalg.inv(dt * numpy.asarray(A1, dtype=float))
         if self.algebraic_fields:
-            # beta = constraint_scale ||M||_F / ||K||_F, and K changes with
-            # sigma.
-            self._assemble_K(tensor=self.K)
-            self.beta = (self.constraint_scale * self._normM
-                         / self.K.petscmat.norm(PETSc.NormType.FROBENIUS))
-            self.C = numpy.eye(self.num_stages) + self.beta * self.S
-        if self.op is not None:
-            self.op.S = self.S
-            if self.algebraic_fields:
-                self.op.set_beta(self.beta)
+            self._assemble_K()
+            self.op.set_beta(self._beta_scale
+                             / self.op.K.norm(PETSc.NormType.FROBENIUS))
 
     def update(self, pc: PETSc.PC) -> None:
-        if self.linearisation != "start":
-            self._update_state()
+        if self._state_expr is not None:
+            self.state.interpolate(self._state_expr)
         self._set_time_step()
         if not self._M_constant:
-            self._assemble_M(tensor=self.M)
-        self._assemble_K(tensor=self.K)
+            self._assemble_M()
+        self._assemble_K()
 
-    def _stage_matmul(self, B: numpy.ndarray, x: PETSc.Vec,
-                      dofs: numpy.ndarray | None = None) -> None:
-        """Compute x <- (B x I) x, on the given local degrees of freedom of
-        each stage only."""
-        s = self.num_stages
-        with x as arr:
-            a = arr.reshape(s, -1)
-            if dofs is None:
-                a[:] = B @ a
-            else:
-                a[:, dofs] = B @ a[:, dofs]
+    def _algebraic_transform(self) -> numpy.ndarray:
+        """Return C = I + beta S, the transformation of the algebraic
+        unknowns between the stage system and the Sylvester equation."""
+        S = self.op.S
+        return numpy.eye(len(S)) + self.op.beta * S
 
-    def _stage_residual(self, xt: PETSc.Vec) -> tuple[float, float]:
-        """Return the relative and the absolute residual of the stage system
-        for a candidate solution of the Sylvester equation.
+    def _to_stage_unknowns(self, x: PETSc.Vec) -> None:
+        """Convert, in place, a solution of the Sylvester equation to a
+        correction of the stage unknowns.
 
-        :arg xt: the candidate solution, before the change of the algebraic
-            unknowns.
+        The algebraic unknowns are Z = Zt C^T. For a stage-value stepper with
+        a basis other than Lagrange, the stage unknowns are the coefficients
+        of the stage values in that basis.
         """
-        x, r = self._candidate, self._residual
-        xt.copy(x)
         if self.algebraic_fields:
-            self._stage_matmul(self.C, x, self._algebraic_dofs)
-        self._stage_jacobian.mult(x, r)
-        r.aypx(-1.0, self._outer_rhs)
-        rabs = r.norm()
-        return rabs / self._outer_rhs_norm, rabs
+            _stage_matmul(self._algebraic_transform(), x,
+                          self.op.algebraic_dofs)
+        if self._to_coefficients is not None:
+            _stage_matmul(self._to_coefficients, x)
 
-    def _converged_outer(self, ksp: PETSc.KSP, its: int, rnorm: float):
-        """The convergence test of the Sylvester solve on the residual of the
-        stage system. It keeps the iterate with the smallest residual in
-        ``self._best``."""
-        x = ksp.buildSolution(self._iterate)
-        rel, rabs = self._stage_residual(x)
-        if rel < self._best_rnorm:
-            self._best_rnorm, self._best_its = rel, its
-            x.copy(self._best)
-        if rabs < ksp.atol:
-            return PETSc.KSP.ConvergedReason.CONVERGED_ATOL
-        if rel < ksp.rtol:
-            return PETSc.KSP.ConvergedReason.CONVERGED_RTOL
-        if its - self._best_its >= self.stagnation_its:
-            # No progress: the residual is at its attainable level.
-            return PETSc.KSP.ConvergedReason.CONVERGED_ITS
-        return PETSc.KSP.ConvergedReason.CONVERGED_ITERATING
-
-    def _truncate_rhs(self, x: PETSc.Vec, y: PETSc.Vec) -> None:
+    def _truncated_svd(self, x: PETSc.Vec, y: PETSc.Vec) -> int:
         """Compute y = vec(R_r), where x = vec(R) and R_r is the truncated
-        singular value decomposition of R."""
-        vecs = self._stage_vecs
-        s = len(vecs)
+        singular value decomposition of R.
+
+        :returns: the rank r of R_r.
+        """
+        vecs = [self.op.K.createVecRight() for _ in range(len(self.op.S))]
         _get_stages(x, vecs)
-        rhs_basis = _OrthonormalBasis()
-        G = numpy.zeros((s + 1, s))
-        _append_to_basis(rhs_basis, vecs, 0, G)
-        U, sv, Wt = numpy.linalg.svd(G[:s])
-        tau = self.rank_tol_factor * self.ksp.rtol
-        r = int(numpy.count_nonzero(sv > tau * sv[0])) if sv[0] > 0 else 0
-        self.rank = r
+        s = len(vecs)
+        rhs_basis, U, sv, Wt = _thin_svd(vecs)
+        r = _numerical_rank(sv, self.rank_tol_factor * self.ksp.rtol)
         if r in (0, s):
             x.copy(y)
-            return
+            return r
         coefficients = U[:, :r] @ (sv[:r, None] * Wt[:r])
         for j, v in enumerate(vecs):
             rhs_basis.linear_combination(coefficients[:, j], v)
         _set_stages(vecs, y)
+        return r
 
     def apply(self, pc: PETSc.PC, x: PETSc.Vec, y: PETSc.Vec) -> None:
-        if self._sylvester_rhs is None:
-            self._sylvester_rhs = x.duplicate()
-            self._candidate = x.duplicate()
-            self._residual = x.duplicate()
-            self._iterate = x.duplicate()
-            self._best = x.duplicate()
-        self._stage_jacobian = pc.getOperators()[0]
-        self._outer_rhs = x
-        self._outer_rhs_norm = x.norm() or 1.0
-        self._best_rnorm, self._best_its = numpy.inf, 0
         b = self._sylvester_rhs
-        self._truncate_rhs(x, b)
-        self._stage_matmul(self.A1inv, b)
+        self.rank = self._truncated_svd(x, b)
+        _stage_matmul(self.A1inv, b)
         if self.algebraic_fields:
             # The constraint equations are multiplied by C^T.
-            self._stage_matmul(self.C, b, self._algebraic_dofs)
+            _stage_matmul(self._algebraic_transform(), b,
+                          self.op.algebraic_dofs)
+        if self._outer_test is not None:
+            self._outer_test.reset(pc.getOperators()[0], x)
         self.ksp.solve(b, y)
-        if self.residual == "outer" and 0 < self._best_its < self.ksp.its:
-            # Return the iterate with the smallest residual.
-            self._best.copy(y)
-        if self.algebraic_fields:
-            # The algebraic unknowns are Z = Zt C^T.
-            self._stage_matmul(self.C, y, self._algebraic_dofs)
+        if self._outer_test is not None:
+            self._outer_test.copy_best(self.ksp, y)
+        self._to_stage_unknowns(y)
 
     def applyTranspose(self, pc: PETSc.PC, x: PETSc.Vec, y: PETSc.Vec) -> None:
         raise NotImplementedError("IRKSylvesterPC has no transpose")
@@ -1088,7 +1131,7 @@ class IRKSylvesterPC(PCBase):
         viewer.printfASCII(f"Shift sigma: {float(self.sigma)}\n")
         if self.algebraic_fields:
             viewer.printfASCII(f"Algebraic fields {self.algebraic_fields},"
-                               f" beta: {self.beta}\n")
+                               f" beta: {self.op.beta}\n")
         if self.rank is not None:
             viewer.printfASCII(f"Rank of the last right-hand side: {self.rank}\n")
         viewer.printfASCII("KSP for the Sylvester equation:\n")

@@ -14,8 +14,14 @@ with the stage-derivative and the stage-value time steppers.  The demos
 The Sylvester equation
 ----------------------
 
-Let the semi-discrete problem be :math:`M u' + f(u) = 0`, with the mass
-matrix :math:`M` and the Jacobian :math:`J` of :math:`f`.  For a method
+Let the semi-discrete problem be :math:`F(t, u, u') = 0`.  The mass
+matrix :math:`M` is the derivative of :math:`F` with respect to
+:math:`u'`, and the Jacobian :math:`J` is its derivative with respect to
+:math:`u`.  For :math:`F = M u' + f(u)`, :math:`J` is the Jacobian of
+:math:`f`.  The preconditioner evaluates :math:`F` at a single stage,
+as a diagonally implicit Runge-Kutta stepper does, and computes
+:math:`M` and :math:`J` from the form ``Jp`` of the stepper if it is
+given, otherwise from ``J``, otherwise from ``F``.  For a method
 with :math:`s` stages and Butcher matrix :math:`A`, the Jacobian of the
 stage system is
 
@@ -41,7 +47,11 @@ The shift :math:`\sigma` is the smallest real part of the eigenvalues of
 implicit methods.  Up to the factor :math:`\sigma`, :math:`K_\sigma` is
 the matrix :math:`M + h \bar J` of one backward Euler step with the time
 step :math:`h = 1/\sigma`.  If the stepper splits the Butcher matrix,
-the preconditioner takes this into account.  The time step, the shift
+the preconditioner takes this into account.  If the stage-value stepper
+uses a basis other than Lagrange (``basis_type="Bernstein"``), the stage
+unknowns are coefficients in that basis, and the preconditioner converts
+the solution of the Sylvester equation to these coefficients.  The
+option ``restrict=True`` of the stepper is not supported.  The time step, the shift
 and :math:`S_\sigma` are taken from the stepper at each update of the
 preconditioner, so that a change of the time step is followed.
 
@@ -94,12 +104,14 @@ change how the inner solves are used:
 Nonlinear problems
 ------------------
 
-For a nonlinear problem :math:`\bar J` is the Jacobian of :math:`f` at
+For a nonlinear problem :math:`\bar J` and :math:`M` are evaluated at
 a combination of the stage values, chosen with
 ``sylvester_linearisation``: the mean of the stage values (``mean``,
 the default), the last stage value (``last``), or the solution at the
-start of the time step (``start``).  It is computed again at each
-Newton iteration.  The preconditioner then differs from the stage
+start of the time step (``start``).  The time at which the coefficients
+are evaluated is the same combination of the stage times, and the rate
+:math:`u'` is zero.  :math:`\bar J` is computed again at each Newton
+iteration.  The preconditioner then differs from the stage
 Jacobian by the differences between the stage Jacobians and
 :math:`\bar J`, which are of the order of the time step.
 
@@ -109,7 +121,11 @@ Differential-algebraic equations
 If some fields have no time derivative, for example the pressure of the
 incompressible Navier-Stokes equations, :math:`M` is singular and the
 method above cannot be used.  The preconditioner finds these algebraic
-fields from the zero diagonal blocks of :math:`M`.  It changes the
+fields from the zero columns of blocks of :math:`M`, and requires their
+rows of blocks of :math:`M` to be zero too.  A mass matrix with zero
+diagonal blocks, for example of :math:`\partial_t a \, q +
+\partial_t b \, v`, can be invertible: then no field is algebraic.  The preconditioner
+changes the
 algebraic unknowns and multiplies the constraint equations by the
 matrix :math:`C = I + \beta S_\sigma`, which acts on the stage index.
 The Sylvester equation then has the mass matrix
