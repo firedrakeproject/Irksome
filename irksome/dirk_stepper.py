@@ -1,10 +1,31 @@
 import numpy
-from ufl import as_ufl, lhs
+from ufl import Form, as_ufl, lhs
+from ufl.core.expr import Expr
 
 from .constant import vecconst, MeshConstant
 from .ufl.deriv import TimeDerivative, expand_time_derivatives
 from .tools import extract_timedep_arguments, replace
 from .backend import get_backend
+
+
+def single_stage_form(F: Form, t: Expr, u: Expr, time: Expr, value: Expr,
+                      rate: Expr) -> Form:
+    """Evaluate a semi-discrete form at a given time, state and rate.
+
+    The form ``F(t, u, Dt(u))`` becomes ``F(time, value, rate)``. The time
+    derivatives of the given functions of ``t`` in ``F`` are applied first.
+
+    :arg F: the semi-discrete form.
+    :arg t: the time variable of ``F``.
+    :arg u: the unknown of ``F``. This is the trial function if ``F`` is
+        bilinear, and the solution otherwise.
+    :arg time: the time at which ``F`` is evaluated.
+    :arg value: the expression that replaces ``u``.
+    :arg rate: the expression that replaces ``Dt(u)``.
+    :returns: the form ``F(time, value, rate)``.
+    """
+    F = expand_time_derivatives(F, t=t, timedep_coeffs=(u,))
+    return replace(F, {t: time, u: value, TimeDerivative(u): rate})
 
 
 def getFormDIRK(F, ks, butch, t, dt, u0, bcs=None, kgac=None, backend="firedrake"):
@@ -15,9 +36,6 @@ def getFormDIRK(F, ks, butch, t, dt, u0, bcs=None, kgac=None, backend="firedrake
     v, u = extract_timedep_arguments(F, u0)
     V = backend_cls.get_function_space(v)
     assert V == backend_cls.get_function_space(u0)
-
-    # preprocess time derivatives
-    F = expand_time_derivatives(F, t=t, timedep_coeffs=(u,))
 
     num_stages = butch.num_stages
 
@@ -31,10 +49,7 @@ def getFormDIRK(F, ks, butch, t, dt, u0, bcs=None, kgac=None, backend="firedrake
         k0, g, a, c = kgac
     k = k0 if u0 == u else u
 
-    repl = {t: t + c * dt,
-            u: g + k * (a * dt),
-            TimeDerivative(u): k}
-    stage_F = replace(F, repl)
+    stage_F = single_stage_form(F, t, u, t + c * dt, g + k * (a * dt), k)
 
     bcnew = []
 

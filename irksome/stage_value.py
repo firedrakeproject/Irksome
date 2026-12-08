@@ -34,6 +34,24 @@ def to_value(u0, stages, vandermonde):
     return dot(vandermonde[1:], u_np)
 
 
+def to_coefficients(vandermonde: numpy.ndarray | None) -> numpy.ndarray | None:
+    """Return the matrix that maps increments of the stage values to
+    increments of the stage unknowns.
+
+    This is the inverse of the map from the stage unknowns to the stage
+    values in :func:`to_value`, restricted to increments, which do not
+    change ``u0``.
+
+    :arg vandermonde: the change of basis of :func:`to_value`, or ``None``
+        for the Lagrange basis, where the stage unknowns are the stage
+        values.
+    :returns: an s x s array, or ``None`` if the map is the identity.
+    """
+    if vandermonde is None:
+        return None
+    return numpy.linalg.inv(numpy.asarray(vandermonde[1:, 1:], dtype=float))
+
+
 def getFormStage(F, butch, t, dt, u0, stages, bcs=None, splitting=AI, vandermonde=None, aux_indices=None, backend: str = "firedrake"):
     """Given a time-dependent variational form and a
     :class:`ButcherTableau`, produce UFL for the s-stage RK method.
@@ -316,6 +334,16 @@ class StageValueTimeStepper(StageCoupledTimeStepper):
                             stages, bcs=bcs,
                             splitting=self.splitting,
                             vandermonde=self.vandermonde)
+
+    def stage_values(self) -> list:
+        """Return the stage values as expressions of the stage unknowns.
+
+        These are the expressions that replace the solution in the form of
+        the stage system.
+
+        :returns: a list with one expression per stage.
+        """
+        return [as_tensor(u) for u in to_value(self.u0, self.stages, self.vandermonde)]
 
     def set_initial_guess(self):
         """Set a constant-in-time initial guess"""

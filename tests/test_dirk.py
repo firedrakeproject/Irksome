@@ -1,6 +1,8 @@
+import numpy
 import pytest
 from firedrake import *
 from irksome import WSODIRK, Alexander, Dt, MeshConstant, TimeStepper
+from irksome.dirk_stepper import single_stage_form
 from ufl import replace
 
 wsodirks = [WSODIRK(*x) for x in ((4, 3, 2), (4, 3, 3))]
@@ -316,3 +318,24 @@ def test_dirk_rejects_constant_jacobian():
     with pytest.raises(ValueError):
         TimeStepper(F, Alexander(), t, dt, u, stage_type="dirk",
                     constant_jacobian=True)
+
+
+def test_single_stage_form():
+    """single_stage_form replaces t, u and Dt(u), and applies the time
+    derivatives of the given functions of t."""
+    msh = UnitIntervalMesh(4)
+    V = FunctionSpace(msh, "CG", 1)
+    MC = MeshConstant(msh)
+    t = MC.Constant(0.3)
+    u = Function(V)
+    v = TestFunction(V)
+    F = (inner(Dt(u), v) + inner(t * u, v) - inner(Dt(sin(t)), v)) * dx
+
+    time = MC.Constant(0.7)
+    value = Function(V).assign(2.0)
+    rate = Function(V).assign(5.0)
+    G = single_stage_form(F, t, u, time, value, rate)
+    expected = (inner(rate, v) + inner(time * value, v)
+                - inner(cos(time), v)) * dx
+    assert numpy.allclose(assemble(G).dat.data_ro,
+                          assemble(expected).dat.data_ro)
