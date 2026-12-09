@@ -21,10 +21,6 @@ def getFormDIRK(F, ks, butch, t, dt, u0, bcs=None, kgac=None, backend="firedrake
 
     num_stages = butch.num_stages
 
-    # Note: the Constant c is used for substitution in both the
-    # variational form and BC's, and we update it for each stage in
-    # the loop over stages in the advance method.  The Constant a is
-    # used similarly in the variational form
     MC = MeshConstant(V.mesh(), backend=backend)
     if kgac is None:
         k0 = backend_cls.Function(V)
@@ -49,19 +45,22 @@ def getFormDIRK(F, ks, butch, t, dt, u0, bcs=None, kgac=None, backend="firedrake
     a_vals = numpy.array([MC.Constant(0.0) for i in range(num_stages)],
                          dtype=object)
     d_val = MC.Constant(1.0)
+    c_bc = MC.Constant(1.0)
     for bc in bcs:
+        if not isinstance(bc, backend_cls.DirichletBC):
+            raise NotImplementedError("DIRKTimeStepper only supports DirichletBC")
         bcarg = bc._original_arg
         if bcarg == 0:
             # Homogeneous BC, just zero out stage dofs
             bcnew.append(bc)
         else:
-            bcarg_stage = replace(as_ufl(bcarg), {t: t+c*dt})
+            bcarg_stage = replace(as_ufl(bcarg), {t: t+c_bc*dt})
             gdat = bcarg_stage - backend_cls.bc2space(bc, u0)
             gdat -= sum(backend_cls.bc2space(bc, ks[i]) * (a_vals[i] * dt) for i in range(num_stages))
             gdat /= d_val * dt
             bcnew.append(bc.reconstruct(g=gdat))
 
-    return stage_F, (k0, g, a, c), bcnew, (a_vals, d_val)
+    return stage_F, (k0, g, a, c), bcnew, (a_vals, d_val, c_bc)
 
 
 class DIRKTimeStepper:
@@ -107,6 +106,7 @@ class DIRKTimeStepper:
         self.BB = vecconst(butcher_tableau.b, backend=backend)
 
         self.V = V = self._backend.get_function_space(u0)
+        self.F = F
         self.u0 = u0
         self.t = t
         self.dt = dt
@@ -119,15 +119,15 @@ class DIRKTimeStepper:
         # "ks" is a list of functions for the stage values
         # that we update as we go.  We need to remember the
         # stage values we've computed earlier in the time step...
-        stage_F, kgac, bcnew, (a_vals, d_val) = getFormDIRK(
+        stage_F, kgac, bcnew, (a_vals, d_val, c_bc) = getFormDIRK(
             F, self.ks, butcher_tableau, t, dt, u0, bcs=bcs, backend=backend)
         k, g, a, c = kgac
         self.kgac = kgac
         self.bcnew = bcnew
-        self.bc_constants = a_vals, d_val
+        self.bc_constants = a_vals, d_val, c_bc
 
-        stage_J = self.get_bilinear_form(J, u0, k, tableau=butcher_tableau)
-        stage_Jp = self.get_bilinear_form(Jp, u0, k, tableau=butcher_tableau)
+        stage_J = self.get_bilinear_form(J, k, tableau=butcher_tableau)
+        stage_Jp = self.get_bilinear_form(Jp, k, tableau=butcher_tableau)
 
         appctx_irksome = {"stepper": self}
         if appctx is None:
@@ -136,16 +136,16 @@ class DIRKTimeStepper:
             appctx = {**appctx, **appctx_irksome}
         self.appctx = appctx
 
+        constant_jacobian = kwargs.pop("constant_jacobian", False)
+        if constant_jacobian:
+            raise ValueError("Cannot set constant_jacobian=True on a DIRK")
+
         self.problem = backend_cls.create_variational_problem(
             stage_F, k, bcs=bcnew, J=stage_J, Jp=stage_Jp,
             form_compiler_parameters=kwargs.pop("form_compiler_parameters", None),
             is_linear=kwargs.pop("is_linear", False),
             restrict=kwargs.pop("restrict", False),
-            constant_jacobian=kwargs.pop("constant_jacobian", False),
         )
-        constant_jacobian = kwargs.pop("constant_jacobian", False)
-        if constant_jacobian:
-            raise ValueError("Cannot set constant_jacobian=True on a DIRK")
 
         self.solver = backend_cls.create_variational_solver(
             self.problem, appctx=appctx,
@@ -156,24 +156,24 @@ class DIRKTimeStepper:
             **kwargs,
         )
 
-    def get_bilinear_form(self, form, u0, stages, tableau=None):
+    def get_bilinear_form(self, form, stages, tableau=None):
         if form is None:
             return form
-        Fbig, *_ = self.get_form_and_bcs(u0, stages, F=form, bcs=(), tableau=tableau)
+        Fbig, *_ = self.get_form_and_bcs(stages, F=form, bcs=(), tableau=tableau)
         is_bilinear = len(Fbig.arguments()) == 2
         return lhs(Fbig) if is_bilinear else self._backend.derivative(Fbig, stages)
 
-    def update_bc_constants(self, i, c):
+    def update_bc_constants(self, i):
         AAb = self.AAb
         CCone = self.CCone
-        a_vals, d_val = self.bc_constants
+        a_vals, d_val, c_bc = self.bc_constants
         ns = AAb.shape[1]
         for j in range(i):
             a_vals[j].assign(AAb[i, j])
         for j in range(i, ns):
             a_vals[j].zero()
         d_val.assign(AAb[i, i])
-        c.assign(CCone[i])
+        c_bc.assign(CCone[i])
 
     def advance(self):
         k, g, a, c = self.kgac
@@ -186,8 +186,9 @@ class DIRKTimeStepper:
             g.assign(sum((ks[j] * (self.AA[i, j] * dt) for j in range(i)), u0))
 
             # update BC constants for the variational problem
-            self.update_bc_constants(i, c)
+            self.update_bc_constants(i)
             a.assign(self.AA[i, i])
+            c.assign(self.butcher_tableau.c[i])
 
             # solve new variational problem, stash the computed
             # stage value.

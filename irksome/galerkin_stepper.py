@@ -13,7 +13,7 @@ from .tools import AI, IA, dot, extract_timedep_arguments, fields_to_components,
 from .constant import vecconst
 from .discontinuous_galerkin_stepper import getElement as getTestElement
 from .integrated_lagrange import IntegratedLagrange
-from .tableaux.ButcherTableaux import CollocationButcherTableau
+from .tableaux.ButcherTableaux import ButcherTableau, CollocationButcherTableau
 from .stage_derivative import getForm
 from .stage_value import getFormStage
 from .backend import get_backend
@@ -87,7 +87,6 @@ def getTermGalerkin(F, L_trial, L_test, Q, t, dt, u0, stages, test, aux_indices,
 
     qpts = Q.get_points()
     qwts = Q.get_weights()
-    assert qpts.size >= L_test.space_dimension()
     tabulate_trials = L_trial.tabulate(1, qpts)
     trial_vals = tabulate_trials[(0,)]
     trial_dvals = tabulate_trials[(1,)]
@@ -337,7 +336,7 @@ class ContinuousPetrovGalerkinTimeStepper(StageCoupledTimeStepper):
             order = self.order
         aux_indices = aux_indices or self.aux_indices
 
-        if isinstance(tableau, CollocationButcherTableau):
+        if isinstance(tableau, ButcherTableau):
             # Galerkin collocation is equivalent to an IRK up to row scaling
             row_scale = tableau.b
 
@@ -386,7 +385,7 @@ class ContinuousPetrovGalerkinTimeStepper(StageCoupledTimeStepper):
             quadrature = quadrature or self.quadrature
             max_quadrature_degree = self.max_quadrature_degree
         else:
-            raise TypeError("Expecting CollocationButcherTableau or ContinuousPetrovGalerkinScheme")
+            raise TypeError("Expecting ButcherTableau or ContinuousPetrovGalerkinScheme")
 
         return getFormGalerkin(F, trial_el, test_el, quadrature,
                                self.t, self.dt, self.u0, stages,
@@ -446,3 +445,30 @@ class ContinuousPetrovGalerkinTimeStepper(StageCoupledTimeStepper):
     def tabulate_poly(self, sample_points):
         vander = vecconst(self.trial_el.tabulate(0, sample_points)[(0,)])
         return vander
+
+    def build_poly(self):
+        """Sample fields in their temporal spaces.
+
+        Non-auxiliary fields use the trial basis and the initial value.
+        Auxiliary fields use the test basis.
+        """
+        super().build_poly()
+        if not self.aux_indices:
+            return
+
+        points = np.reshape(self.sample_points, (-1, 1))
+        test_vals = vecconst(self.test_el.tabulate(0, points)[(0,)])
+        stage_components = reshape(self.stages, (self.num_stages, -1))
+        samples = np.stack([reshape(sample, (-1,)) for sample in self.sample_values])
+
+        V = self._backend.get_function_space(self.u0)
+        aux_components = fields_to_components(V, self.aux_indices)
+        samples[:, aux_components] = dot(
+            test_vals.T, stage_components[:, aux_components]
+        )
+
+        shape = self.u0.ufl_shape
+        self.sample_values = [
+            as_tensor(sample.reshape(shape)) if shape else sample[0]
+            for sample in samples
+        ]

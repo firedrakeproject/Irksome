@@ -15,9 +15,13 @@ concurrency:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [latest, dev-main]
     runs-on: [self-hosted, Linux]
     container:
-      image: firedrakeproject/firedrake-vanilla-default:latest
+      image: firedrakeproject/firedrake-vanilla-default:${{ matrix.version }}
     steps:
       - name: Fix HOME
         # For unknown reasons GitHub actions overwrite HOME to /github/home
@@ -62,9 +66,17 @@ jobs:
 
   dolfinx:
     runs-on: [ubuntu-latest]
-    container: ghcr.io/fenics/dolfinx/dolfinx:stable
+    container: ghcr.io/fenics/dolfinx/dolfinx:${{ matrix.label }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [
+          "stable",
+          "nightly"
+        ]
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@v7
       with:
         # Download Irksome into a subdirectory not called 'irksome' to make sure
         # that the package installs correctly. Otherwise 'import irksome' may
@@ -74,10 +86,16 @@ jobs:
     - name: Install irksome
       working-directory: irksome-repo
       run: |
-        python3 -m pip install .[dolfinx]
+        python3 -m pip install .[dolfinx]  --no-build-isolation
 
     - name: Install pyadjoint as it is used in conftest.py
       run: python3 -m pip install pyadjoint-ad
+
+    - name: Run linting
+      working-directory: irksome-repo
+      run: |
+        python3 -m pip install flake8
+        make lint
 
     - name: Run dolfinx tests
       working-directory: irksome-repo/tests
