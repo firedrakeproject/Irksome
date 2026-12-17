@@ -13,12 +13,6 @@ from ufl.classes import (Argument, Coefficient, Conj, Curl, ConstantValue, Deriv
                          Div, Expr, Grad, Indexed, ReferenceGrad,
                          ReferenceValue, SpatialCoordinate, Variable)
 
-try:
-    from ufl.corealg.multifunction import MultiFunction
-except ImportError:
-    # MultiFunction is deprecated and will be removed from UFL
-    MultiFunction = None
-
 
 class IrksomeImportOrderException(Exception):
     pass
@@ -27,13 +21,19 @@ class IrksomeImportOrderException(Exception):
 def check_irksome_import_order():
     """Check that irksome has been imported early enough.
 
-    Due to the inadequacies of the UFL type system, it is not possible to
-    define a new UFL type once any ufl MultiFunction has been used.
+    Due to the inadequacies of the UFL type system, before UFL 2026.3 it is
+    not possible to define a new UFL type once any ufl MultiFunction has been
+    used. Later versions of UFL do not implement any algorithm as a
+    MultiFunction, and will eventually remove it.
 
-    There is nothing to check if UFL no longer provides MultiFunction.
-    This function can be removed once we only support such versions of UFL."""
-    if MultiFunction is None:
+    This function can be removed once we require UFL 2026.3, which is
+    the case for Firedrake releases after 2026.10."""
+
+    ufl_version = tuple(map(int, metadata.version("fenics-ufl").split(".")[:2]))
+    if ufl_version >= (2026, 3):
         return
+
+    from ufl.corealg.multifunction import MultiFunction
 
     try:
         firedrake_version = metadata.version("firedrake")
