@@ -2,6 +2,7 @@ from functools import singledispatchmethod
 from importlib import metadata
 import sys
 
+from packaging.version import Version
 from ufl.constantvalue import as_ufl
 from ufl.core.ufl_type import ufl_type
 from ufl.corealg.dag_traverser import DAGTraverser
@@ -12,7 +13,6 @@ from ufl.form import BaseForm
 from ufl.classes import (Argument, Coefficient, Conj, Curl, ConstantValue, Derivative,
                          Div, Expr, Grad, Indexed, ReferenceGrad,
                          ReferenceValue, SpatialCoordinate, Variable)
-from ufl.corealg.multifunction import MultiFunction
 
 
 class IrksomeImportOrderException(Exception):
@@ -22,19 +22,27 @@ class IrksomeImportOrderException(Exception):
 def check_irksome_import_order():
     """Check that irksome has been imported early enough.
 
-    Due to the inadequacies of the UFL type system, it is not possible to
-    define a new UFL type once any ufl MultiFunction has been used.
+    Due to the inadequacies of the UFL type system, before UFL 2026.3 it is
+    not possible to define a new UFL type once any ufl MultiFunction has been
+    used. Later versions of UFL do not implement any algorithm as a
+    MultiFunction, and will eventually remove it.
 
-    This restriction can be removed once all MultiFunctions have been
-    transitioned to ufl.corealg.dag_traverser.DAGTraverser."""
+    This function can be removed once we require UFL 2026.3, which is
+    the case for Firedrake releases after 2026.10."""
+
+    # Compare with .dev0 to include development versions
+    if Version(metadata.version("fenics-ufl")) >= Version("2026.3.0.dev0"):
+        return
+
+    from ufl.corealg.multifunction import MultiFunction
 
     try:
-        firedrake_version = metadata.version("firedrake")
+        firedrake_version = Version(metadata.version("firedrake"))
     except metadata.PackageNotFoundError:
         # Firedrake not yet imported, the handler cache should be clean.
         expected_cache_size = 0
     else:
-        if firedrake_version < "2026.04":
+        if firedrake_version < Version("2026.4.0.dev0"):
             expected_cache_size = 2
         else:
             expected_cache_size = 1
