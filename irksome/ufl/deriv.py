@@ -2,6 +2,7 @@ from functools import singledispatchmethod
 from importlib import metadata
 import sys
 
+from packaging.version import Version
 from ufl.constantvalue import as_ufl
 from ufl.core.ufl_type import ufl_type
 from ufl.corealg.dag_traverser import DAGTraverser
@@ -29,19 +30,19 @@ def check_irksome_import_order():
     This function can be removed once we require UFL 2026.3, which is
     the case for Firedrake releases after 2026.10."""
 
-    ufl_version = tuple(map(int, metadata.version("fenics-ufl").split(".")[:2]))
-    if ufl_version >= (2026, 3):
+    # Compare with .dev0 to include development versions
+    if Version(metadata.version("fenics-ufl")) >= Version("2026.3.0.dev0"):
         return
 
     from ufl.corealg.multifunction import MultiFunction
 
     try:
-        firedrake_version = metadata.version("firedrake")
+        firedrake_version = Version(metadata.version("firedrake"))
     except metadata.PackageNotFoundError:
         # Firedrake not yet imported, the handler cache should be clean.
         expected_cache_size = 0
     else:
-        if firedrake_version < "2026.04":
+        if firedrake_version < Version("2026.4.0.dev0"):
             expected_cache_size = 2
         else:
             expected_cache_size = 1
