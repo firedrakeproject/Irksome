@@ -49,7 +49,7 @@ def heat(n, deg, scheme, reaction=None, constant_jacobian=True, **kwargs):
     # NOTE dt must be constant
     stepper = TimeStepper(F, scheme, t, dt, u, bcs=bcs,
                           solver_parameters=params,
-                          **({"constant_jacobian": True} if constant_jacobian else {}),
+                          constant_jacobian=constant_jacobian,
                           **kwargs)
 
     nsteps = int(np.ceil(1.0/float(dt)))
@@ -81,7 +81,7 @@ def test_heat_galerkin_collocation(deg, convrate, time_stages, stage_type):
 
 
 @pytest.mark.parametrize("scheme,kwargs", [(RadauIIA(2), {"stage_type": "value"}),
-                                           (BDF(2), {"constant_jacobian": False}),
+                                           (BDF(2), {}),
                                            (DiscontinuousGalerkinScheme(1), {})])
 def test_heat_mixed_time_summand(scheme, kwargs):
     split = heat(4, 2, scheme, reaction="split", **kwargs)
