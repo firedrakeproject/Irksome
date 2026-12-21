@@ -415,6 +415,16 @@ class DIRKIMEXMethod:
         self.butcher_tableau = butcher_tableau
         self.num_stages = butcher_tableau.num_stages
 
+        AA = butcher_tableau.A
+        BB = butcher_tableau.b
+        zero_diagonal = {i for i in range(1, self.num_stages) if abs(AA[i, i]) <= 1e-15}
+        self._skip_implicit = {i for i in zero_diagonal if BB[i] == 0 and not np.any(AA[i+1:, i])}
+        if zero_diagonal - self._skip_implicit:
+            bcs = tuple(bcs or ())
+            if any(bc._original_arg != 0 for bc in bcs):
+                raise NotImplementedError("Cannot impose inhomogeneous Dirichlet data through a zero diagonal "
+                                          "when the implicit stage derivative is used")
+
         self.V = V = backend_cls.get_function_space(u0)
         self.u0 = u0
         self.t = t
@@ -471,9 +481,7 @@ class DIRKIMEXMethod:
         self.kgchat = khat, ghat, chat
         self.bc_constants = a_vals, ahat_vals, d_val
 
-        AA = butcher_tableau.A
         A_hat = butcher_tableau.A_hat
-        BB = butcher_tableau.b
         B_hat = butcher_tableau.b_hat
 
         if np.abs(AA[0, 0]) <= 1e-15:
@@ -524,6 +532,10 @@ class DIRKIMEXMethod:
                 k_hat_split = k_hat_s[j].subfunctions
                 for gbit, kbit, k_hat_bit in zip(g.subfunctions, ksplit, k_hat_split):
                     gbit += dtc * (float(AA[i, j]) * kbit + float(A_hat[i, j]) * k_hat_bit)
+
+            if i in self._skip_implicit:
+                ghat.assign(g)
+                continue
 
             # Solve for current stage
             for j in range(i):
