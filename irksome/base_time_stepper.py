@@ -45,6 +45,12 @@ class BaseTimeStepper:
     def solver_stats(self):
         pass
 
+    def invalidate_jacobian(self):
+        """
+        Forces the matrix to be reassembled next time it is required.
+        """
+        self._backend.invalidate_jacobian(self.solver)
+
 
 class StageCoupledTimeStepper(BaseTimeStepper):
     """This developer-level class provides common features used by
@@ -260,9 +266,3 @@ class StageCoupledTimeStepper(BaseTimeStepper):
         num_samples = vander.shape[1]
         self.sample_values = [sum(ks[j] * vander[j, i] for j in range(len(ks)))
                               for i in range(num_samples)]
-
-    def invalidate_jacobian(self):
-        """
-        Forces the matrix to be reassembled next time it is required.
-        """
-        self._backend.invalidate_jacobian(self.solver)
