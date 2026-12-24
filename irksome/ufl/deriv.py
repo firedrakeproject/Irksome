@@ -15,6 +15,10 @@ from ufl.classes import (Argument, Coefficient, Conj, Curl, ConstantValue, Deriv
                          Div, Expr, Grad, Indexed, ReferenceGrad,
                          ReferenceValue, SpatialCoordinate, Variable)
 
+# Check the signature because UFL changed this API without changing its version.
+# Remove once we require UFL 2027.1.
+UFL_TYPE_TAKES_NUM_OPS = "num_ops" in signature(ufl_type).parameters
+
 
 class IrksomeImportOrderException(Exception):
     pass
@@ -23,16 +27,11 @@ class IrksomeImportOrderException(Exception):
 def check_irksome_import_order():
     """Check that irksome has been imported early enough.
 
-    Due to the inadequacies of the UFL type system, before UFL 2026.3 it is
-    not possible to define a new UFL type once any ufl MultiFunction has been
-    used. Later versions of UFL do not implement any algorithm as a
-    MultiFunction, and will eventually remove it.
+    Before UFL 2027.1, a MultiFunction caches its handler table the first
+    time it runs, so a UFL type defined later is missing from that table.
 
-    This function can be removed once we require UFL 2026.3, which is
-    the case for Firedrake releases after 2026.10."""
-
-    # Compare with .dev0 to include development versions
-    if Version(metadata.version("fenics-ufl")) >= Version("2026.3.0.dev0"):
+    This function can be removed once we require UFL 2027.1."""
+    if not UFL_TYPE_TAKES_NUM_OPS:
         return
 
     from ufl.corealg.multifunction import MultiFunction
@@ -67,8 +66,7 @@ def check_irksome_import_order():
         ExtractSubBlock.index_inliner = ExtractSubBlock.IndexInliner()
 
 
-# Check the signature because UFL changed this API without changing its version.
-if "num_ops" in signature(ufl_type).parameters:
+if UFL_TYPE_TAKES_NUM_OPS:
     time_derivative_type = ufl_type(num_ops=1)
 else:
     time_derivative_type = ufl_type
