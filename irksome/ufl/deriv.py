@@ -3,6 +3,7 @@ from importlib import metadata
 from inspect import signature
 import sys
 
+from packaging.version import Version
 from ufl.constantvalue import as_ufl
 from ufl.core.ufl_type import ufl_type
 from ufl.corealg.dag_traverser import DAGTraverser
@@ -13,7 +14,10 @@ from ufl.form import BaseForm
 from ufl.classes import (Argument, Coefficient, Conj, Curl, ConstantValue, Derivative,
                          Div, Expr, Grad, Indexed, ReferenceGrad,
                          ReferenceValue, SpatialCoordinate, Variable)
-from ufl.corealg.multifunction import MultiFunction
+
+# Check the signature because UFL changed this API without changing its version.
+# Remove once we require UFL 2027.1.
+UFL_TYPE_TAKES_NUM_OPS = "num_ops" in signature(ufl_type).parameters
 
 
 class IrksomeImportOrderException(Exception):
@@ -23,19 +27,22 @@ class IrksomeImportOrderException(Exception):
 def check_irksome_import_order():
     """Check that irksome has been imported early enough.
 
-    Due to the inadequacies of the UFL type system, it is not possible to
-    define a new UFL type once any ufl MultiFunction has been used.
+    Before UFL 2027.1, a MultiFunction caches its handler table the first
+    time it runs, so a UFL type defined later is missing from that table.
 
-    This restriction can be removed once all MultiFunctions have been
-    transitioned to ufl.corealg.dag_traverser.DAGTraverser."""
+    This function can be removed once we require UFL 2027.1."""
+    if not UFL_TYPE_TAKES_NUM_OPS:
+        return
+
+    from ufl.corealg.multifunction import MultiFunction
 
     try:
-        firedrake_version = metadata.version("firedrake")
+        firedrake_version = Version(metadata.version("firedrake"))
     except metadata.PackageNotFoundError:
         # Firedrake not yet imported, the handler cache should be clean.
         expected_cache_size = 0
     else:
-        if firedrake_version < "2026.04":
+        if firedrake_version < Version("2026.4.0.dev0"):
             expected_cache_size = 2
         else:
             expected_cache_size = 1
@@ -59,8 +66,7 @@ def check_irksome_import_order():
         ExtractSubBlock.index_inliner = ExtractSubBlock.IndexInliner()
 
 
-# Check the signature because UFL changed this API without changing its version.
-if "num_ops" in signature(ufl_type).parameters:
+if UFL_TYPE_TAKES_NUM_OPS:
     time_derivative_type = ufl_type(num_ops=1)
 else:
     time_derivative_type = ufl_type
