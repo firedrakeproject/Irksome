@@ -56,7 +56,8 @@ class MultistepTimeStepper(BaseTimeStepper):
 
         self.problem = self._backend.create_variational_problem(
             Fnew, self.us[-1], J=J, Jp=Jp, bcs=bcsnew, form_compiler_parameters=kwargs.pop("form_compiler_parameters", None),
-            is_linear=kwargs.pop("is_linear", False), restrict=kwargs.pop("restrict", False))
+            is_linear=kwargs.pop("is_linear", False), restrict=kwargs.pop("restrict", False),
+            constant_jacobian=kwargs.pop("constant_jacobian", False))
 
         self.solver = self._backend.create_variational_solver(
             self.problem, appctx=self.appctx, nullspace=nullspace, transpose_nullspace=transpose_nullspace,

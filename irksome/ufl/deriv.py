@@ -1,5 +1,6 @@
 from functools import singledispatchmethod
 from importlib import metadata
+from inspect import signature
 import sys
 
 from packaging.version import Version
@@ -66,9 +67,14 @@ def check_irksome_import_order():
         ExtractSubBlock.index_inliner = ExtractSubBlock.IndexInliner()
 
 
-@ufl_type(num_ops=1,
-          inherit_shape_from_operand=0,
-          inherit_indices_from_operand=0)
+# Check the signature because UFL changed this API without changing its version.
+if "num_ops" in signature(ufl_type).parameters:
+    time_derivative_type = ufl_type(num_ops=1)
+else:
+    time_derivative_type = ufl_type
+
+
+@time_derivative_type
 class TimeDerivative(Derivative):
     """UFL node representing a time derivative of some quantity/field.
     Note: Currently form compilers do not understand how to process
@@ -81,6 +87,21 @@ class TimeDerivative(Derivative):
 
     def __init__(self, f):
         Derivative.__init__(self, (f,))
+
+    @property
+    def ufl_shape(self) -> tuple[int, ...]:
+        """Return the shape of the operand."""
+        return self.ufl_operands[0].ufl_shape
+
+    @property
+    def ufl_free_indices(self) -> tuple[int, ...]:
+        """Return the free indices of the operand."""
+        return self.ufl_operands[0].ufl_free_indices
+
+    @property
+    def ufl_index_dimensions(self) -> tuple[int, ...]:
+        """Return the dimensions of the free indices of the operand."""
+        return self.ufl_operands[0].ufl_index_dimensions
 
     def __str__(self):
         return "d{%s}/dt" % (self.ufl_operands[0],)
