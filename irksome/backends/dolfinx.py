@@ -15,6 +15,8 @@ except ModuleNotFoundError:
         "DOLFINx is not installed. Please install DOLFINx to use the DOLFINx backend of Irksome."
     )
 import ufl
+import ufl.functionspace
+from ufl.core.ufl_type import UFLObject
 import typing
 import numpy as np
 import numpy.typing as npt
@@ -274,13 +276,53 @@ def _flatten(objs: Sequence[ufl.core.expr.Expr]) -> ufl.core.expr.Expr:
     return ufl.as_vector(_components(objs))
 
 
-class _SymbolicMixedSpace(ufl.MixedFunctionSpace):
-    """A :class:`ufl.MixedFunctionSpace` of independent DOLFINx spaces with a value shape.
+class _SymbolicMixedSpace(ufl.functionspace.AbstractFunctionSpace, UFLObject):
+    """The stacked components of a :class:`ufl.MixedFunctionSpace` of independent DOLFINx spaces.
 
-    The value shape is that of the stacked components of the sub-spaces. The space is
-    symbolic only: it has no element or dofmap, and coefficients and arguments on it are
-    replaced by the stacked components of per-space objects before assembly.
+    A single space with the value shape of the stacked components of the sub-spaces, so that
+    a coefficient or argument on it is one object. It is not a :class:`ufl.MixedFunctionSpace`,
+    whose arguments are one per sub-space. The space is symbolic only: it has no element or
+    dofmap, and coefficients and arguments on it are replaced by the stacked components of
+    per-space objects before assembly.
     """
+
+    def __init__(self, *spaces: ufl.FunctionSpace):
+        super().__init__()
+        self._mixed_space = ufl.MixedFunctionSpace(*spaces)
+        self._primal = self._mixed_space._primal
+        self._dual = self._mixed_space._dual
+
+    @property
+    def mixed_space(self) -> ufl.MixedFunctionSpace:
+        """The mixed space of the sub-spaces."""
+        return self._mixed_space
+
+    def ufl_sub_spaces(self) -> tuple[ufl.FunctionSpace, ...]:
+        return self._mixed_space.ufl_sub_spaces()
+
+    def ufl_sub_space(self, i: int) -> ufl.FunctionSpace:
+        return self._mixed_space.ufl_sub_space(i)
+
+    def num_sub_spaces(self) -> int:
+        return self._mixed_space.num_sub_spaces()
+
+    def __len__(self) -> int:
+        return self.num_sub_spaces()
+
+    def ufl_elements(self):
+        return self._mixed_space.ufl_elements()
+
+    def ufl_element(self):
+        return self._mixed_space.ufl_element()
+
+    def ufl_domains(self):
+        return self._mixed_space.ufl_domains()
+
+    def ufl_domain(self):
+        return self._mixed_space.ufl_domain()
+
+    def dual(self) -> _SymbolicMixedSpace:
+        return type(self)(*self._mixed_space.dual().ufl_sub_spaces())
 
     @property
     def value_size(self) -> int:
@@ -294,8 +336,8 @@ class _SymbolicMixedSpace(ufl.MixedFunctionSpace):
     def from_mixed_space(cls, W: ufl.MixedFunctionSpace) -> _SymbolicMixedSpace:
         """Get the symbolic space of ``W``.
 
-        UFL compares mixed function spaces by their sub-spaces, so the symbolic spaces of the
-        same ``W`` compare equal.
+        The symbolic spaces of the same ``W`` compare equal, as they compare by their
+        mixed spaces.
         """
         if isinstance(W, cls):
             return W
@@ -305,6 +347,18 @@ class _SymbolicMixedSpace(ufl.MixedFunctionSpace):
         return all(
             V.ufl_element().is_cellwise_constant() for V in self.ufl_sub_spaces()
         )
+
+    def _ufl_hash_data_(self) -> typing.Hashable:
+        return ("SymbolicMixedSpace", self._mixed_space)
+
+    def _ufl_signature_data_(self, renumbering):
+        return ("SymbolicMixedSpace", self._mixed_space._ufl_signature_data_(renumbering))
+
+    def __repr__(self) -> str:
+        return f"_SymbolicMixedSpace(*{self.ufl_sub_spaces()!r})"
+
+    def __str__(self) -> str:
+        return repr(self)
 
 
 class MixedFunction(ufl.Coefficient):
