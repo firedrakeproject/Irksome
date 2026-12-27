@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from firedrake import *
-from irksome import Dt, MeshConstant, TimeStepper, ARS_DIRK_IMEX, SSPK_DIRK_IMEX
+from irksome import Dt, MeshConstant, TimeStepper, ARS_DIRK_IMEX, DIRK_IMEX, SSPK_DIRK_IMEX
 from irksome.labeling import explicit
 
 
@@ -143,6 +143,47 @@ def heat_dirichletbc(butcher_tableau):
                          ids=["ARS(1,1,1)", "ARS(2,2,2)", "ARS(4,4,3)"])
 def test_1d_heat_dirichletbc(bt):
     heat_dirichletbc(bt)
+
+
+def test_zero_diagonal_dirichletbc():
+    A = np.array([[0.5, 0.0], [0.5, 0.0]])
+    bt = DIRK_IMEX(A, A[-1], A.sum(axis=1), np.array([[1.0]]),
+                   np.array([0.5, 0.5]), np.array([0.0, 1.0]), 1)
+    msh = UnitIntervalMesh(4)
+    V = FunctionSpace(msh, "CG", 1)
+    t, dt = Constant(0.0), Constant(0.1)
+    u, v = Function(V), TestFunction(V)
+    F = inner(Dt(u), v) * dx + inner(grad(u), grad(v)) * dx
+    stepper = TimeStepper(F, bt, t, dt, u, Fexp=inner(u, v) * dx,
+                          bcs=DirichletBC(V, 1 + t, "on_boundary"),
+                          stage_type="dirkimex")
+    stepper.advance()
+
+    half_step = Function(V)
+    Fhalf = inner(half_step, v) * dx + dt/2 * inner(grad(half_step), grad(v)) * dx
+    solve(Fhalf == 0, half_step, bcs=DirichletBC(V, 1 + dt/2, "on_boundary"))
+    assert np.isfinite(u.dat.data_ro).all()
+    assert norm(u - (1 - dt + dt**2/2) * half_step) < 1.e-12
+
+
+@pytest.mark.parametrize("a,b", [(0.5, 0.0), (0.0, 0.5)], ids=["later stage", "final update"])
+def test_zero_diagonal_used_derivative(a, b):
+    A = np.array([[0.5, 0, 0], [0.5, 0, 0], [0.5-a, a, 0.5]])
+    bt = DIRK_IMEX(A, np.array([0.5-b, b, 0.5]), A.sum(axis=1),
+                   np.array([[0.5, 0], [0, 1]]), np.array([0, 1, 0]), np.array([0, 0.5, 1]), 1)
+    msh = UnitIntervalMesh(4)
+    V = FunctionSpace(msh, "CG", 1)
+    t, dt = Constant(0.0), Constant(0.1)
+    u, v = Function(V), TestFunction(V)
+    F = inner(Dt(u), v) * dx + inner(grad(u), grad(v)) * dx
+
+    def stepper(g):
+        return TimeStepper(F, bt, t, dt, u, Fexp=inner(u, v) * dx,
+                           bcs=DirichletBC(V, g, "on_boundary"), stage_type="dirkimex")
+
+    stepper(0).advance()
+    with pytest.raises(NotImplementedError, match="zero diagonal"):
+        stepper(1 + t)
 
 
 def vecconvdiff_neumannbc(butcher_tableau, order, N):
