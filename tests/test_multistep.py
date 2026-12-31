@@ -323,3 +323,31 @@ def test_startup_tableau(startup_tableau):
             heat_startup_tableau(startup_tableau)
     else:
         heat_startup_tableau(startup_tableau)
+
+
+def test_invalidate_jacobian():
+    mesh = UnitSquareMesh(2, 2)
+    V = FunctionSpace(mesh, "CG", 1)
+    v = TestFunction(V)
+
+    def run(constant_jacobian):
+        t = Constant(0.0)
+        dt = Constant(0.1)
+        rate = Constant(1.0)
+        u = Function(V).assign(1.0)
+        F = inner(Dt(u) + rate * u, v) * dx
+        stepper = TimeStepper(F, BDF(2), t, dt, u, solver_parameters=lu_params,
+                              startup_parameters={'tableau': BDF(1)}, constant_jacobian=constant_jacobian)
+        stepper.startup()
+        t.assign(stepper.startup_t)
+        stepper.advance()
+        t.assign(t + dt)
+        # One solve per step, so the old matrix is reused unless we invalidate it
+        rate.assign(2.0)
+        if constant_jacobian:
+            stepper.invalidate_jacobian()
+        stepper.advance()
+        return u
+
+    reference = run(False)
+    assert norm(run(True) - reference) / norm(reference) < 1e-12
