@@ -326,7 +326,8 @@ def test_startup_tableau(startup_tableau):
 
 
 def test_invalidate_jacobian():
-    V = FunctionSpace(UnitSquareMesh(2, 2), "CG", 1)
+    mesh = UnitSquareMesh(2, 2)
+    V = FunctionSpace(mesh, "CG", 1)
     v = TestFunction(V)
 
     def run(constant_jacobian):
@@ -341,6 +342,7 @@ def test_invalidate_jacobian():
         t.assign(stepper.startup_t)
         stepper.advance()
         t.assign(t + dt)
+        # One solve per step, so the old matrix is reused unless we invalidate it
         rate.assign(2.0)
         if constant_jacobian:
             stepper.invalidate_jacobian()
